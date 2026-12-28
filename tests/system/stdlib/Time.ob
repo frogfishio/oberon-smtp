@@ -1,0 +1,17 @@
+MODULE Time;
+(* FOR TESTS ONLY. In place of the system's clock: the time that the test sets. *)
+TYPE Timestamp* = RECORD ns: INTEGER END; Clock* = RECORD unused: INTEGER END;
+VAR now: INTEGER;
+
+PROCEDURE Set*(nanos: INTEGER);
+BEGIN now := nanos
+END Set;
+
+PROCEDURE Wall*(clock: Clock; VAR stamp: Timestamp);
+BEGIN stamp.ns := now + clock.unused
+END Wall;
+
+PROCEDURE UnixNanos*(stamp: Timestamp): INTEGER;
+RETURN stamp.ns
+END UnixNanos;
+END Time.

@@ -1,0 +1,316 @@
+MODULE Main;
+(* SMTP.Mail against a reader of its own, which is first tried on the examples of the RFCs. *)
+IMPORT Mail := SMTP.Mail, H := SMTP.Header, R := Reader, Random, Text;
+
+VAR m: Mail.Message; list: R.Mailboxes; dice: Random.State;
+
+(* ---- The reader ---- *)
+
+PROCEDURE CheckReader;
+VAR d: BYTES; s: R.Span; v: STRING; parts: R.Spans;
+BEGIN
+  (* RFC 5322, A.1.2 *)
+  d := Text.Encode("From: \"Joe Q. Public\" <john.q.public@example.com>\r\nTo: Mary Smith <mary@x.test>, jdoe@example.org, Who? <one@y.test>\r\nCc: <boss@nil.test>, \"Giant; \\\"Big\\\" Box\" <sysservices@example.net>\r\nDate: Tue, 1 Jul 2003 10:52:37 +0200\r\nMessage-ID: <5678.21-Nov-1997@example.com>\r\n\r\nHi everyone.\r\n");
+  R.CheckWire(d); R.Whole(d, s);
+  ASSERT(R.Header(d, s, "from", 0, v) = 1); R.Addresses(v, list); ASSERT((list.count = 1) & (list.items[0].name = "Joe Q. Public") & (list.items[0].address = "john.q.public@example.com"));
+  ASSERT(R.Header(d, s, "To", 0, v) = 1); R.Addresses(v, list);
+  ASSERT((list.count = 3) & (list.items[0].name = "Mary Smith") & (list.items[1].name = "") & (list.items[1].address = "jdoe@example.org") & (list.items[2].name = "Who?"));
+  ASSERT(R.Header(d, s, "Cc", 0, v) = 1); R.Addresses(v, list); ASSERT((list.items[0].address = "boss@nil.test") & (list.items[1].name = "Giant; \"Big\" Box"));
+  R.Body(d, s); ASSERT(R.AsText(R.Cut(d, s)) = "Hi everyone.\r\n");
+  (* RFC 5322, 2.2.3 *)
+  d := Text.Encode("Subject: This\r\n is a test\r\n\r\n"); R.Whole(d, s); ASSERT((R.Header(d, s, "Subject", 0, v) = 1) & (v = "This is a test"));
+  (* RFC 2047, 8 *)
+  ASSERT(R.Decoded("=?ISO-8859-1?B?SWYgeW91IGNhbiByZWFkIHRoaXMgeW8=?=  =?ISO-8859-1?B?dSB1bmRlcnN0YW5kIHRoZSBleGFtcGxlLg==?=") = "If you can read this you understand the example.");
+  R.Addresses("=?ISO-8859-1?Q?Keld_J=F8rn_Simonsen?= <keld@dkuug.dk>", list); ASSERT(list.items[0].name = "Keld Jørn Simonsen");
+  ASSERT((R.Decoded("=?ISO-8859-1?Q?a?= b") = "a b") & (R.Decoded("=?ISO-8859-1?Q?a?=   =?ISO-8859-1?Q?b?=") = "ab") & (R.Decoded("=?ISO-8859-1?Q?a_b?=") = "a b"));
+  (* RFC 2045, 6.7 *)
+  d := Text.Encode("Now's the time =\r\nfor all folk to come=\r\n to the aid of their country."); R.Whole(d, s); ASSERT(R.AsText(R.Quoted(d, s)) = "Now's the time for all folk to come to the aid of their country.");
+  (* RFC 2183, 2, and RFC 2231, 4 *)
+  ASSERT((R.Kind("Attachment; filename=genome.jpeg; x=1") = "attachment") & R.Parameter("attachment; filename=genome.jpeg; x=1", "filename", v) & (v = "genome.jpeg"));
+  ASSERT(R.Parameter("application/x-stuff; title*=us-ascii'en-us'This%20is%20%2A%2A%2Afun%2A%2A%2A", "title", v) & (v = "This is ***fun***"));
+  ASSERT(R.Parameter("application/x-stuff; title*0*=us-ascii'en'This%20is%20even%20more%20; title*1*=%2A%2A%2Afun%2A%2A%2A%20", "title", v) & (v = "This is even more ***fun*** "));
+  (* RFC 2046, 5.1.1 *)
+  d := Text.Encode("Preamble\r\n--simple boundary\r\n\r\nNo line break at the end.\r\n--simple boundary\r\nContent-type: text/plain; charset=us-ascii\r\n\r\nOne at the end.\r\n\r\n--simple boundary--\r\n\r\nEpilogue\r\n");
+  R.Whole(d, s); R.Split(d, s, "simple boundary", parts); ASSERT(parts.count = 2);
+  s := parts.items[0]; R.Body(d, s); ASSERT(R.AsText(R.Cut(d, s)) = "No line break at the end."); s := parts.items[1]; R.Body(d, s); ASSERT(R.AsText(R.Cut(d, s)) = "One at the end.\r\n")
+END CheckReader;
+
+(* ---- Reading what Format gives ---- *)
+
+PROCEDURE Formatted(m: Mail.Message; VAR s: R.Span): BYTES;
+VAR d, again: BYTES;
+BEGIN ASSERT(Mail.Format(m, d) = Mail.Ok); ASSERT((Mail.Format(m, again) = Mail.Ok) & (again = d)); R.CheckWire(d); R.Whole(d, s)
+RETURN d
+END Formatted;
+
+(* The one header of this name. *)
+PROCEDURE The(d: BYTES; s: R.Span; name: STRING): STRING;
+VAR v: STRING;
+BEGIN ASSERT(R.Header(d, s, name, 0, v) = 1)
+RETURN v
+END The;
+
+PROCEDURE None(d: BYTES; s: R.Span; name: STRING): BOOLEAN;
+VAR v: STRING;
+RETURN R.Header(d, s, name, 0, v) = 0
+END None;
+
+PROCEDURE Content(d: BYTES; whole: R.Span): BYTES;
+VAR how: STRING; b: BYTES; s: R.Span;
+BEGIN
+  s := whole; how := The(d, s, "Content-Transfer-Encoding"); R.Body(d, s);
+  IF how = "base64" THEN b := R.Base64(d, s) ELSE ASSERT(how = "quoted-printable"); b := R.Quoted(d, s) END
+RETURN b
+END Content;
+
+PROCEDURE Divide(d: BYTES; whole: R.Span; kind: STRING; VAR parts: R.Spans);
+VAR type, boundary: STRING; s: R.Span;
+BEGIN s := whole; type := The(d, s, "Content-Type"); ASSERT((R.Kind(type) = kind) & R.Parameter(type, "boundary", boundary) & (LEN(boundary) <= 70)); R.Body(d, s); R.Split(d, s, boundary, parts)
+END Divide;
+
+PROCEDURE CRLF(s: STRING): STRING;
+VAR i: INTEGER; r: STRING;
+BEGIN
+  WHILE i < LEN(s) DO
+    IF s[i] = "\r" THEN r := r + "\r\n"; IF (i + 1 < LEN(s)) & (s[i + 1] = "\n") THEN INC(i) END ELSIF s[i] = "\n" THEN r := r + "\r\n" ELSE r := r + STR(s[i]) END;
+    INC(i)
+  END
+RETURN r
+END CRLF;
+
+(* A single part ends with a line end, whatever the text ends with. *)
+PROCEDURE Ended(s: STRING): STRING;
+VAR r: STRING;
+BEGIN r := CRLF(s); IF ~Text.EndsWith(r, "\r\n") & (LEN(r) > 0) THEN r := r + "\r\n" END
+RETURN r
+END Ended;
+
+PROCEDURE Begin(VAR m: Mail.Message);
+BEGIN ASSERT(Mail.Start(m, "app@example.org", "") = Mail.Ok)
+END Begin;
+
+(* ---- The cases ---- *)
+
+PROCEDURE CheckSimple;
+VAR d, e: BYTES; s: R.Span; id: STRING; other: Mail.Message; i: INTEGER;
+BEGIN
+  ASSERT(Mail.Write(m, "app@mail.example.org", "ann@example.org", "Low tide", "Today at 14:10.\n") = Mail.Ok); d := Formatted(m, s);
+  ASSERT((The(d, s, "From") = "app@mail.example.org") & (The(d, s, "To") = "ann@example.org") & (The(d, s, "Subject") = "Low tide") & (The(d, s, "MIME-Version") = "1.0"));
+  ASSERT(None(d, s, "Cc") & None(d, s, "Bcc") & None(d, s, "Reply-To") & None(d, s, "Sender"));
+  ASSERT((The(d, s, "Content-Type") = "text/plain; charset=utf-8") & (R.AsText(Content(d, s)) = "Today at 14:10.\r\n"));
+  (* The name of this machine is not in the Message-ID: 32 letters and the domain of the sender. *)
+  id := The(d, s, "Message-ID"); ASSERT((LEN(id) = 51) & (id[0] = "<") & Text.EndsWith(id, "@mail.example.org>"));
+  FOR i := 1 TO 32 DO ASSERT((id[i] >= "a") & (id[i] <= "p")) END;
+  ASSERT(Text.EndsWith(The(d, s, "Date"), " +0000") & (Text.Find(The(d, s, "Date"), ", ") = 3));
+  ASSERT((Mail.Sender(m) = "app@mail.example.org") & (Mail.RecipientCount(m) = 1) & (Mail.Recipient(m, 0) = "ann@example.org"));
+  (* A copy is a message of its own, and each new one has its own Message-ID. *)
+  other := m; ASSERT(Mail.Subject(other, "High tide") = Mail.Ok); e := Formatted(m, s); ASSERT(e = d);
+  e := Formatted(other, s); ASSERT((The(e, s, "Subject") = "High tide") & (The(e, s, "Message-ID") = id));
+  ASSERT(Mail.Write(other, "app@example.org", "ann@example.org", "", "") = Mail.Ok); e := Formatted(other, s); ASSERT((The(e, s, "Message-ID") # id) & None(e, s, "Subject"))
+END CheckSimple;
+
+PROCEDURE CheckDate;
+BEGIN
+  (* RFC 5322, A.5 has the same moment in another zone. *)
+  ASSERT(H.Date(880127706) = "Fri, 21 Nov 1997 15:55:06 +0000");
+  ASSERT(H.Date(0) = "Thu, 1 Jan 1970 00:00:00 +0000"); ASSERT(H.Date(951782400) = "Tue, 29 Feb 2000 00:00:00 +0000"); ASSERT(H.Date(951868799) = "Tue, 29 Feb 2000 23:59:59 +0000");
+  ASSERT(H.Date(951868800) = "Wed, 1 Mar 2000 00:00:00 +0000"); ASSERT(H.Date(978307199) = "Sun, 31 Dec 2000 23:59:59 +0000"); ASSERT(H.Date(4107542400) = "Mon, 1 Mar 2100 00:00:00 +0000");
+  ASSERT(H.Date(253402300799) = "Fri, 31 Dec 9999 23:59:59 +0000")
+END CheckDate;
+
+PROCEDURE CheckPeople;
+VAR d: BYTES; s: R.Span; names: ARRAY 14 OF STRING; i: INTEGER; other: Mail.Message;
+BEGIN
+  names[0] := "Ann"; names[1] := "Ann O'Neil"; names[2] := "O'Neil, Ann"; names[3] := "Ann \"The Tide\" \\ O'Neil"; names[4] := "Jürgen Größe"; names[5] := "山田太郎"; names[6] := "a  b"; names[7] := " x ";
+  names[8] := "<evil@example.org>, b"; names[9] := "=?UTF-8?B?QQ==?="; names[10] := "J. Doe (work); x: y"; names[11] := "Gezeiten für Köln, und noch sehr viel mehr, als in eine einzige Zeile passen kann ☂☂☂";
+  names[12] := "abcdefghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz abcdefghijklmnopqrstuvwxyz"; names[13] := "";
+  Begin(m); ASSERT(Mail.ReplyTo(m, "desk@example.org", names[4]) = Mail.Ok);
+  FOR i := 0 TO 13 DO ASSERT(Mail.To(m, "u" + Text.FromInt(i) + "@example.org", names[i]) = Mail.Ok); ASSERT(Mail.CC(m, "c" + Text.FromInt(i) + "@example.org", names[13 - i]) = Mail.Ok) END;
+  ASSERT(Mail.BCC(m, "secret@example.org", "Hidden") = Mail.Ok); d := Formatted(m, s);
+  R.Addresses(The(d, s, "To"), list); ASSERT(list.count = 14); FOR i := 0 TO 13 DO ASSERT((list.items[i].name = names[i]) & (list.items[i].address = "u" + Text.FromInt(i) + "@example.org")) END;
+  R.Addresses(The(d, s, "Cc"), list); ASSERT(list.count = 14); FOR i := 0 TO 13 DO ASSERT((list.items[i].name = names[13 - i]) & (list.items[i].address = "c" + Text.FromInt(i) + "@example.org")) END;
+  R.Addresses(The(d, s, "Reply-To"), list); ASSERT((list.count = 1) & (list.items[0].name = names[4]));
+  ASSERT(~Text.Contains(R.AsText(d), "secret") & ~Text.Contains(R.AsText(d), "Hidden") & (Mail.RecipientCount(m) = 29) & (Mail.Recipient(m, 28) = "secret@example.org"));
+  FOR i := 0 TO 12 DO ASSERT(Mail.Start(other, "app@example.org", names[i]) = Mail.Ok); d := Formatted(other, s); R.Addresses(The(d, s, "From"), list); ASSERT((list.count = 1) & (list.items[0].name = names[i])) END;
+  (* The same address twice gets it once. Before the @ upper case counts, behind it not. *)
+  Begin(m); ASSERT(Mail.To(m, "Ann@example.org", "") = Mail.Ok); ASSERT(Mail.CC(m, "Ann@EXAMPLE.org", "") = Mail.Ok); ASSERT(Mail.BCC(m, "Ann@example.org", "") = Mail.Ok); ASSERT(Mail.RecipientCount(m) = 1);
+  ASSERT(Mail.To(m, "ann@example.org", "") = Mail.Ok); ASSERT(Mail.RecipientCount(m) = 2);
+  (* 100 in all, and the 101st is refused where it is added. *)
+  Begin(m); FOR i := 0 TO 99 DO ASSERT(Mail.To(m, "same@example.org", "") = Mail.Ok) END;
+  ASSERT(Mail.To(m, "b@example.org", "") = Mail.TooLarge); ASSERT(Mail.CC(m, "b@example.org", "") = Mail.TooLarge); ASSERT(Mail.BCC(m, "b@example.org", "") = Mail.TooLarge); ASSERT(Mail.RecipientCount(m) = 1);
+  (* Nobody in To is allowed. *)
+  Begin(m); ASSERT(Mail.BCC(m, "b@example.org", "") = Mail.Ok); d := Formatted(m, s); ASSERT(None(d, s, "To"))
+END CheckPeople;
+
+PROCEDURE CheckAddresses;
+VAR long: STRING;
+BEGIN
+  ASSERT(H.CheckAddress("a@b") = H.Ok); ASSERT(H.CheckAddress("first.last+tag=x@mail-1.example.org") = H.Ok); ASSERT(H.CheckAddress("!#$%&'*+-/=?^_`{|}~@example.org") = H.Ok);
+  ASSERT(H.CheckAddress("") = H.Syntax); ASSERT(H.CheckAddress("ann") = H.Syntax); ASSERT(H.CheckAddress("@example.org") = H.Syntax); ASSERT(H.CheckAddress("ann@") = H.Syntax);
+  ASSERT(H.CheckAddress("a@b@c") = H.Syntax); ASSERT(H.CheckAddress(".ann@example.org") = H.Syntax); ASSERT(H.CheckAddress("ann.@example.org") = H.Syntax); ASSERT(H.CheckAddress("a..b@example.org") = H.Syntax);
+  ASSERT(H.CheckAddress("a b@example.org") = H.Syntax); ASSERT(H.CheckAddress("<ann@example.org>") = H.Syntax); ASSERT(H.CheckAddress("ann@example.org> SIZE=1") = H.Syntax);
+  ASSERT(H.CheckAddress("ann@example..org") = H.Syntax); ASSERT(H.CheckAddress("ann@.org") = H.Syntax); ASSERT(H.CheckAddress("ann@example.org.") = H.Syntax);
+  ASSERT(H.CheckAddress("ann@-a.org") = H.Syntax); ASSERT(H.CheckAddress("ann@a-.org") = H.Syntax); ASSERT(H.CheckAddress("ann@a.b-") = H.Syntax); ASSERT(H.CheckAddress("ann@a_b.org") = H.Syntax);
+  ASSERT(H.CheckAddress("a,b@example.org") = H.Syntax); ASSERT(H.CheckAddress("ann@example.org\r\nRCPT TO:<x@example.org>") = H.Syntax); ASSERT(H.CheckAddress("\"a\n\"@example.org") = H.Syntax);
+  ASSERT(H.CheckAddress("\"a b\"@example.org") = H.Unsupported); ASSERT(H.CheckAddress("ann@[127.0.0.1]") = H.Unsupported); ASSERT(H.CheckAddress("jürgen@example.org") = H.Unsupported); ASSERT(H.CheckAddress("ann@köln.example") = H.Unsupported);
+  ASSERT(Text.Repeat("a", 64, long)); ASSERT(H.CheckAddress(long + "@example.org") = H.Ok); ASSERT(H.CheckAddress(long + "a@example.org") = H.TooLarge); ASSERT(H.CheckAddress("a@" + long + ".org") = H.Syntax);
+  ASSERT(Text.Repeat("a.", 125, long)); ASSERT(H.CheckAddress("ab@" + long + "a") = H.Ok); ASSERT(H.CheckAddress("abc@" + long + "a") = H.TooLarge)
+END CheckAddresses;
+
+PROCEDURE CheckHeaders;
+VAR d: BYTES; s: R.Span; subjects: ARRAY 14 OF STRING; long, v: STRING; i: INTEGER;
+BEGIN
+  subjects[0] := "Low tide"; subjects[1] := "a  b   c"; subjects[2] := " blank at both ends "; subjects[3] := "Ebbe um 14:10 Uhr ☂"; subjects[4] := "=?UTF-8?B?QQ==?="; subjects[5] := "a =?b"; subjects[6] := "."; subjects[7] := "   ";
+  ASSERT(Text.Repeat("word ", 100, long)); subjects[8] := long + "end"; ASSERT(Text.Repeat("a", 4096, long)); subjects[9] := long; ASSERT(Text.Repeat("☂", 1000, long)); subjects[10] := long; ASSERT(Text.Repeat(" ", 200, long)); subjects[11] := "a" + long + "b";
+  ASSERT(Text.Repeat("a", 60, long)); subjects[12] := long + " " + long; subjects[13] := "\u{1F30A}ü\u{1F30A}ü\u{1F30A}ü\u{1F30A}ü\u{1F30A}ü\u{1F30A}ü\u{1F30A}ü\u{1F30A}ü\u{1F30A}";
+  FOR i := 0 TO 13 DO Begin(m); ASSERT(Mail.Subject(m, subjects[i]) = Mail.Ok); d := Formatted(m, s); ASSERT(R.Decoded(The(d, s, "Subject")) = subjects[i]) END;
+  ASSERT(Text.Repeat("a", 4097, long)); ASSERT(Mail.Subject(m, long) = Mail.TooLarge);
+  Begin(m); ASSERT(Mail.Header(m, "List-Unsubscribe", "<https://example.org/u?id=1>, <mailto:u@example.org>") = Mail.Ok); ASSERT(Mail.Header(m, "X-Tide", "one") = Mail.Ok); ASSERT(Mail.Header(m, "x-tide", "  zwölf  ") = Mail.Ok);
+  ASSERT(Mail.Header(m, "X-Empty", "") = Mail.Ok); ASSERT(Text.Repeat(" ", 2000, long)); ASSERT(Mail.Header(m, "X-Blank", long) = Mail.Ok); ASSERT(Mail.Header(m, "X-Wide", "a" + long + "b") = Mail.TooLarge);
+  ASSERT(Text.Repeat("a", H.MaxWord, long)); ASSERT(Mail.Header(m, "X-Long", long) = Mail.Ok); ASSERT(Mail.Header(m, "X-Long", long + "a") = Mail.TooLarge);
+  d := Formatted(m, s); ASSERT(The(d, s, "List-Unsubscribe") = "<https://example.org/u?id=1>, <mailto:u@example.org>"); ASSERT((R.Header(d, s, "X-Tide", 1, v) = 2) & (R.Decoded(v) = "zwölf")); ASSERT((The(d, s, "X-Empty") = "") & (The(d, s, "X-Blank") = "") & (The(d, s, "X-Long") = long));
+  ASSERT(Text.Repeat(long + " ", 80, long)); i := 0; WHILE Mail.Header(m, "X-Many", "0123456789") = Mail.Ok DO INC(i) END; ASSERT((i > 1000) & (Mail.Header(m, "X-Many", long) = Mail.TooLarge)); d := Formatted(m, s)
+END CheckHeaders;
+
+PROCEDURE Reserved(name: STRING);
+BEGIN ASSERT(Mail.Header(m, name, "x") = Mail.Reserved); ASSERT(Mail.Header(m, Text.UpperASCII(name), "x") = Mail.Reserved)
+END Reserved;
+
+(* None of these may pass, and the message stays as it was. *)
+PROCEDURE CheckInjection;
+VAR d, e: BYTES; s: R.Span; bad: ARRAY 14 OF STRING; i: INTEGER; x: STRING;
+BEGIN
+  bad[0] := "a\r\nBcc: x@example.org"; bad[1] := "a\nBcc: x@example.org"; bad[2] := "a\rBcc: x@example.org"; bad[3] := "a\r\n\r\nbody"; bad[4] := "\n"; bad[5] := "a\r"; bad[6] := "a\u{0}b"; bad[7] := "a\tb"; bad[8] := "a\u{7F}";
+  bad[9] := "a\u{85}b"; bad[10] := "a\u{2028}b"; bad[11] := "a\u{2029}b"; bad[12] := "a\u{1B}[2J"; bad[13] := "a\r\n.\r\nQUIT\r\n";
+  Begin(m); ASSERT(Mail.To(m, "ann@example.org", "Ann") = Mail.Ok); ASSERT(Mail.Subject(m, "s") = Mail.Ok); d := Formatted(m, s);
+  FOR i := 0 TO 13 DO
+    x := bad[i]; ASSERT(Mail.Start(m, "ann@example.org", x) = Mail.Syntax); ASSERT(Mail.Start(m, "ann@example.org" + x, "") = Mail.Syntax); ASSERT(Mail.Start(m, x + "@example.org", "") = Mail.Syntax);
+    ASSERT(Mail.To(m, "ann@example.org", x) = Mail.Syntax); ASSERT(Mail.To(m, "ann@example.org" + x, "") = Mail.Syntax); ASSERT(Mail.CC(m, "ann@example.org", x) = Mail.Syntax); ASSERT(Mail.BCC(m, "ann@example.org", x) = Mail.Syntax);
+    ASSERT(Mail.ReplyTo(m, "ann@example.org", x) = Mail.Syntax); ASSERT(Mail.ReplyTo(m, x + "@example.org", "") = Mail.Syntax);
+    ASSERT(Mail.Subject(m, x) = Mail.Syntax); ASSERT(Mail.Header(m, "X-Tide", x) = Mail.Syntax); ASSERT(Mail.Header(m, "X" + x, "a") = Mail.Syntax);
+    ASSERT(Mail.Attach(m, x, "", d) = Mail.Syntax); ASSERT(Mail.Attach(m, "a", "text/plain" + x, d) = Mail.Syntax); ASSERT(Mail.Attach(m, "a", "text/plain; name=\"" + x + "\"", d) = Mail.Syntax);
+    ASSERT(Mail.Write(m, "ann@example.org", "bob@example.org", x, "") = Mail.Syntax); ASSERT(Mail.Write(m, "ann@example.org", "bob@example.org" + x, "", "") = Mail.Syntax)
+  END;
+  ASSERT(Mail.Header(m, "", "a") = Mail.Syntax); ASSERT(Mail.Header(m, "X Y", "a") = Mail.Syntax); ASSERT(Mail.Header(m, "X:", "a") = Mail.Syntax); ASSERT(Mail.Header(m, "Ü", "a") = Mail.Syntax);
+  Reserved("From"); Reserved("To"); Reserved("Cc"); Reserved("Bcc"); Reserved("Reply-To"); Reserved("Subject"); Reserved("Date"); Reserved("Message-ID"); Reserved("Sender"); Reserved("MIME-Version");
+  Reserved("Content-Type"); Reserved("Content-Transfer-Encoding"); Reserved("Content-X"); Reserved("Received"); Reserved("Return-Path");
+  e := Formatted(m, s); ASSERT(e = d)
+END CheckInjection;
+
+(* The end of a message is a line with only a dot. Text, page and file cannot hold back a CR or LF that makes another. *)
+PROCEDURE CheckSmuggling;
+VAR d, file: BYTES; s: R.Span; parts, inner: R.Spans; ends: ARRAY 5 OF STRING; i, k: INTEGER; x: STRING;
+BEGIN
+  ends[0] := "\n"; ends[1] := "\r"; ends[2] := "\r\n"; ends[3] := "\n\r"; ends[4] := "\r\u{0}\n";
+  FOR i := 0 TO 4 DO FOR k := 0 TO 4 DO
+    x := "a" + ends[i] + "." + ends[k] + "MAIL FROM:<x@example.org>" + ends[i] + ".." + ends[k] + "." + ends[i]; file := Text.Encode(x);
+    Begin(m); ASSERT(Mail.Text(m, x) = Mail.Ok); d := Formatted(m, s); ASSERT(R.AsText(Content(d, s)) = Ended(x));
+    ASSERT(Mail.HTML(m, x + "<p>") = Mail.Ok); ASSERT(Mail.Attach(m, "a.bin", "", file) = Mail.Ok); d := Formatted(m, s);
+    Divide(d, s, "multipart/mixed", parts); ASSERT((parts.count = 2) & (Content(d, parts.items[1]) = file)); Divide(d, parts.items[0], "multipart/alternative", inner);
+    ASSERT((inner.count = 2) & (R.AsText(Content(d, inner.items[0])) = CRLF(x)) & (R.AsText(Content(d, inner.items[1])) = CRLF(x + "<p>")))
+  END END
+END CheckSmuggling;
+
+PROCEDURE CheckFiles;
+VAR d, file: BYTES; s: R.Span; parts: R.Spans; v, long: STRING; names: ARRAY 6 OF STRING; i: INTEGER; block: ARRAY 256 OF BYTE;
+BEGIN
+  names[0] := "tide.csv"; names[1] := "low tide \"1\"; \\ x.csv"; names[2] := "Gezeiten für Köln 'a*%.csv"; names[3] := "潮\u{1F30A}.pdf"; names[4] := "../x/y"; names[5] := "";
+  Begin(m); ASSERT(Text.Repeat("0123456789abcdef", 16, v)); file := Text.Encode(v);
+  FOR i := 0 TO 5 DO ASSERT(Mail.Attach(m, names[i], "text/csv; charset=utf-8", file) = Mail.Ok) END; ASSERT(Mail.Attach(m, "e", "", BYTES(""::bytes)) = Mail.Ok);
+  d := Formatted(m, s); Divide(d, s, "multipart/mixed", parts); ASSERT(parts.count = 7);
+  FOR i := 0 TO 5 DO
+    v := The(d, parts.items[i], "Content-Disposition"); ASSERT((R.Kind(v) = "attachment") & (Content(d, parts.items[i]) = file)); long := ""; ASSERT(R.Parameter(v, "filename", long) = (i < 5)); ASSERT(long = names[i]);
+    ASSERT(The(d, parts.items[i], "Content-Type") = "text/csv; charset=utf-8")
+  END;
+  ASSERT((The(d, parts.items[6], "Content-Type") = "application/octet-stream") & (LEN(Content(d, parts.items[6])) = 0));
+  (* HTML without text is one part. *)
+  Begin(m); ASSERT(Mail.HTML(m, "<p>ü</p>") = Mail.Ok); d := Formatted(m, s); ASSERT((The(d, s, "Content-Type") = "text/html; charset=utf-8") & (R.AsText(Content(d, s)) = "<p>ü</p>\r\n"));
+  ASSERT(Mail.Attach(m, "a", "multipart/mixed; boundary=a", file) = Mail.Unsupported); ASSERT(Mail.Attach(m, "a", "message/rfc822", file) = Mail.Unsupported); ASSERT(Mail.Attach(m, "a", "text", file) = Mail.Syntax); ASSERT(Mail.Attach(m, "a", "text/ü", file) = Mail.Syntax);
+  ASSERT(Text.Repeat("ü", 127, long)); ASSERT(Mail.Attach(m, long + "a", "", file) = Mail.Ok); ASSERT(Mail.Attach(m, long + "ü", "", file) = Mail.TooLarge); ASSERT(Text.Repeat("\"", 255, long)); ASSERT(Mail.Attach(m, long, "", file) = Mail.Ok);
+  ASSERT(Text.Repeat("a", 484, long)); ASSERT(Mail.Attach(m, "a", "text/csv; name=x" + long, file) = Mail.Ok); ASSERT(Mail.Attach(m, "a", "text/csv; name=xx" + long, file) = Mail.TooLarge); d := Formatted(m, s);
+  (* A file whose name or type is the boundary. *)
+  v := The(d, s, "Content-Type"); ASSERT(R.Parameter(v, "boundary", long)); ASSERT(Mail.Attach(m, long, "", file) = Mail.Ok); d := Formatted(m, s); Divide(d, s, "multipart/mixed", parts); ASSERT(parts.count = 5);
+  Begin(m); FOR i := 1 TO 100 DO ASSERT(Mail.Attach(m, "a", "", file) = Mail.Ok) END; ASSERT(Mail.Attach(m, "a", "", file) = Mail.TooLarge)
+END CheckFiles;
+
+(* From MIME-Version on no line has more than 78 characters. The headers before may have a word that nobody can break. *)
+PROCEDURE Narrow(d: BYTES): BOOLEAN;
+VAR text, line, more: STRING; good: BOOLEAN;
+BEGIN
+  text := R.AsText(d); ASSERT(Text.Cut(text, "\r\nMIME-Version", line, more)); text := more; good := TRUE;
+  WHILE Text.Cut(text, "\r\n", line, more) DO good := good & (LEN(line) <= 78); text := more END
+RETURN good
+END Narrow;
+
+(* Names of every length, and a text with the boundaries of its own message in it. *)
+PROCEDURE CheckNarrow;
+VAR d: BYTES; s: R.Span; parts, inner: R.Spans; size: INTEGER; name, unit, v, mixed, other, x: STRING;
+BEGIN
+  FOR size := 1 TO 255 DO
+    CASE size MOD 4 OF 0: unit := "a" | 1: unit := "\"" | 2: unit := " 'x" | 3: unit := "☂" END;
+    ASSERT(Text.Repeat(unit, size DIV Text.UTF8Length(unit), name)); Begin(m); ASSERT(Mail.Attach(m, name, "text/plain; charset=\"utf-8; \\\" x\"; format=flowed; delsp=yes; x-tide=low; x-moon=full; x-wind=none; name=\"a; b\"", BYTES(""::bytes)) = Mail.Ok);
+    d := Formatted(m, s); ASSERT(Narrow(d)); Divide(d, s, "multipart/mixed", parts); v := ""; ASSERT(R.Parameter(The(d, parts.items[0], "Content-Disposition"), "filename", v) = (LEN(name) > 0)); ASSERT(v = name);
+    ASSERT(R.Parameter(The(d, parts.items[0], "Content-Type"), "charset", v) & (v = "utf-8; \" x")); ASSERT(R.Parameter(The(d, parts.items[0], "Content-Type"), "name", v) & (v = "a; b"))
+  END;
+  ASSERT(Mail.Text(m, "a") = 0); ASSERT(Mail.HTML(m, "b") = 0); d := Formatted(m, s); ASSERT(R.Parameter(The(d, s, "Content-Type"), "boundary", mixed)); Divide(d, s, "multipart/mixed", parts); ASSERT(R.Parameter(The(d, parts.items[0], "Content-Type"), "boundary", other));
+  x := "\r\n--" + mixed + "--\r\n--" + other + "--\r\n"; ASSERT(Mail.Text(m, x) = 0); ASSERT(Mail.HTML(m, x) = 0); ASSERT(Mail.Attach(m, "", "", Text.Encode(x)) = 0);
+  d := Formatted(m, s); Divide(d, s, "multipart/mixed", parts); ASSERT(parts.count = 3); Divide(d, parts.items[0], "multipart/alternative", inner); ASSERT(inner.count = 2);
+  ASSERT((R.AsText(Content(d, inner.items[0])) = x) & (R.AsText(Content(d, inner.items[1])) = x) & (R.AsText(Content(d, parts.items[2])) = x))
+END CheckNarrow;
+
+(* Text of pieces that hurt, read back. *)
+PROCEDURE Any(limit: INTEGER; safe: BOOLEAN): STRING;
+VAR s, p: STRING; n, k, count: INTEGER;
+BEGIN
+  ASSERT(Random.Below(dice, limit, count));
+  FOR n := 1 TO count DO
+    ASSERT(Random.Below(dice, 22, k)); IF safe THEN k := k MOD 16 END;
+    CASE k OF 0: p := " " | 1: p := "  " | 2: p := "ü" | 3: p := "☂" | 4: p := "\u{1F30A}" | 5: p := "=" | 6: p := "=?" | 7: p := "\"" | 8: p := "\\" | 9: p := "," | 10: p := "word" | 11: p := "?=" | 12: p := "<" | 13: p := "."
+      | 14: p := "abcdefghijklmnopqrstuvwxyz0123456789" | 15: p := "From " | 16: p := "\r\n" | 17: p := "\n" | 18: p := "\r" | 19: p := "\t" | 20: p := "\u{0}" | 21: p := "\r\n.\r\n" END;
+    s := s + p
+  END
+RETURN s
+END Any;
+
+PROCEDURE CheckAny;
+VAR round: INTEGER; name, subject, text, html, label, v: STRING; d: BYTES; s: R.Span; parts, inner: R.Spans;
+BEGIN
+  Random.Seed(dice, 5321);
+  FOR round := 1 TO 300 DO
+    name := Any(8, TRUE); subject := Any(60, TRUE); text := Any(120, FALSE); html := Any(120, FALSE); label := Any(8, TRUE);
+    ASSERT(Mail.Start(m, "app@example.org", name) = Mail.Ok); ASSERT(Mail.To(m, "a@example.org", name) = Mail.Ok); ASSERT(Mail.To(m, "b@example.org", label) = Mail.Ok);
+    ASSERT(Mail.Subject(m, subject) = Mail.Ok); ASSERT(Mail.Text(m, text) = Mail.Ok); ASSERT(Mail.HTML(m, html) = Mail.Ok); ASSERT(Mail.Header(m, "X-Any", subject) = Mail.Ok);
+    ASSERT(Mail.Attach(m, label, "", Text.Encode(text)) = Mail.Ok);
+    d := Formatted(m, s); ASSERT(Narrow(d)); R.Addresses(The(d, s, "From"), list); ASSERT((list.count = 1) & (list.items[0].name = name));
+    R.Addresses(The(d, s, "To"), list); ASSERT((list.count = 2) & (list.items[0].name = name) & (list.items[1].name = label) & (list.items[1].address = "b@example.org"));
+    IF LEN(subject) > 0 THEN ASSERT(R.Decoded(The(d, s, "Subject")) = subject) END;
+    Divide(d, s, "multipart/mixed", parts); ASSERT(parts.count = 2); Divide(d, parts.items[0], "multipart/alternative", inner); ASSERT(inner.count = 2);
+    ASSERT((R.AsText(Content(d, inner.items[0])) = CRLF(text)) & (R.AsText(Content(d, inner.items[1])) = CRLF(html)));
+    v := ""; ASSERT(R.Parameter(The(d, parts.items[1], "Content-Disposition"), "filename", v) = (LEN(label) > 0)); ASSERT((v = label) & (Content(d, parts.items[1]) = Text.Encode(text)))
+  END
+END CheckAny;
+
+(* A second call replaces the first. *)
+PROCEDURE CheckReplaced;
+VAR d: BYTES; s: R.Span; parts: R.Spans;
+BEGIN
+  Begin(m); ASSERT(Mail.Subject(m, "one") = 0); ASSERT(Mail.Subject(m, "two") = 0); ASSERT(Mail.Text(m, "one") = 0); ASSERT(Mail.Text(m, "two") = 0); ASSERT(Mail.ReplyTo(m, "one@example.org", "One") = 0); ASSERT(Mail.ReplyTo(m, "two@example.org", "") = 0);
+  d := Formatted(m, s); ASSERT((The(d, s, "Subject") = "two") & (The(d, s, "Reply-To") = "two@example.org") & (R.AsText(Content(d, s)) = "two\r\n"));
+  ASSERT(Mail.HTML(m, "one") = 0); ASSERT(Mail.HTML(m, "two") = 0); ASSERT(Mail.Subject(m, "") = 0); d := Formatted(m, s); ASSERT(None(d, s, "Subject")); Divide(d, s, "multipart/alternative", parts); ASSERT((parts.count = 2) & (R.AsText(Content(d, parts.items[1])) = "two"))
+END CheckReplaced;
+
+PROCEDURE CheckMissing;
+VAR empty: Mail.Message; d: BYTES; i: INTEGER;
+BEGIN
+  ASSERT(Mail.To(empty, "a@example.org", "") = Mail.Missing); ASSERT(Mail.CC(empty, "a@example.org", "") = Mail.Missing); ASSERT(Mail.BCC(empty, "a@example.org", "") = Mail.Missing); ASSERT(Mail.ReplyTo(empty, "a@example.org", "") = Mail.Missing);
+  ASSERT(Mail.Subject(empty, "") = Mail.Missing); ASSERT(Mail.Text(empty, "") = Mail.Missing); ASSERT(Mail.HTML(empty, "") = Mail.Missing); ASSERT(Mail.Attach(empty, "", "", d) = Mail.Missing); ASSERT(Mail.Header(empty, "X", "") = Mail.Missing);
+  d := BYTES("kept"::bytes); ASSERT((Mail.Format(empty, d) = Mail.Missing) & (LEN(d) = 4));
+  FOR i := 0 TO 7 DO ASSERT(Mail.Describe(i) # Mail.Describe(-1)) END
+END CheckMissing;
+
+PROCEDURE main(): INTEGER;
+BEGIN
+  CheckReader; CheckSimple; CheckDate; CheckPeople; CheckAddresses; CheckHeaders; CheckInjection; CheckSmuggling; CheckFiles; CheckNarrow; CheckAny; CheckReplaced; CheckMissing
+RETURN 0
+END main;
+END Main.

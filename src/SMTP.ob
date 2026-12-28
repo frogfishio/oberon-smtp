@@ -1,0 +1,415 @@
+(** Hand messages to one mail server, the relay that delivers them. SMTP.Mail builds the messages.
+
+   A message leaves this computer only through TLS, to a server that has proved its name, unless the options say otherwise. *)
+MODULE SMTP;
+IMPORT Mail := SMTP.Mail, P := SMTP.Protocol, Stream := TLS.Stream, Certificates := TLS.Certificates, TCP := Net.TCP, IP := Net.IP, E := Host.Events, S := Net.Status, DNS, Dial := DNS.Dial, IO, Time;
+
+CONST
+  (** Done. For a message: this server has it for every receiver. Whether it reaches the reader is up to the server. *)
+  Ok* = P.Ok;
+  (** A control character, or not an address or a host name. Nothing was sent. *)
+  Syntax* = P.Syntax;
+  (** An address that this library cannot send, or the server wants a login that it does not know. *)
+  Unsupported* = P.Unsupported;
+  (** Over a limit of this library, or over the size that the server names. *)
+  TooLarge* = P.TooLarge;
+  (** The message was never begun with Mail.Start. *)
+  Missing* = Mail.Missing;
+  (** The server took the message, but not for every receiver. The report says for whom. *)
+  SomeRefused* = P.SomeRefused;
+  (** The server took nothing, and trying again will not help. The report has its words. With a count of 0 it did not
+      refuse the message but the conversation, before any was offered. *)
+  Refused* = P.Refused;
+  (** The server took nothing now, and another time it may. *)
+  TryLater* = P.TryLater;
+  (** The whole message was sent, and no answer to it came. It may arrive or not. If you send it again, send the same
+      value, so that many mail programs show it only once. *)
+  DeliveryUnknown* = P.DeliveryUnknown;
+  (** The user or the password is wrong. *)
+  Denied* = P.Denied;
+  (** The message would cross the network unprotected, or the server offers no TLS. No message and no password was sent. *)
+  NotEncrypted* = P.NotEncrypted;
+  (** The name of the server has no address. *)
+  NoHost* = 14;
+  (** No server took the connection, or the system could not try: it has no free port, for example, or allows no more open files. *)
+  NoConnection* = 15;
+  (** The server took too long, or the call reached longestMillis, before the whole message was sent. The server has not
+      taken it. *)
+  TimedOut* = 16;
+  (** The connection broke before the whole message was sent. The server has not taken it. *)
+  Lost* = P.Lost;
+  (** The other side does not speak SMTP. The connection is closed. *)
+  Corrupt* = P.Corrupt;
+  (** This client has no connection, or no longer. Open a new one. *)
+  Closed* = 19;
+  (** A port, a time or a name server that makes no sense. Nothing was sent. *)
+  InvalidRange* = 20;
+  (** This client already has a connection. Close it first, or use another variable. *)
+  InvalidState* = P.InvalidState;
+  (** There is not enough memory, or the system has no room for one more connection. *)
+  NoMemory* = 22;
+  (** The server is not on this computer. Put the domain of this one into Options.helloName. *)
+  NoHelloName* = 23;
+  (** TLS failed, and Report.reason says why: often the certificate, or your own authorities could not be loaded. No
+      message and no password was sent. *)
+  NotSecure* = 24;
+  (** For Options.protection: StartTLS for a server on another computer. To a server on this computer everything goes in
+      the clear, the login too, also if that server offers TLS. If you want TLS there, choose StartTLS or FromStart. *)
+  Automatic* = 0;
+  (** For Options.protection: ask the server for TLS, and go on only with it. Usual on the ports 587 and 25. *)
+  StartTLS* = 1;
+  (** For Options.protection: TLS from the first byte. Usual on port 465. *)
+  FromStart* = 2;
+  (** For Options.protection: none. Everyone on the way can read and change the message. *)
+  Unprotected* = 3;
+  (** The most receivers of one message. *)
+  MaxRecipients* = Mail.MaxRecipients;
+  (** For Options.longestMillis: no end. *)
+  Unlimited* = 9223372036854775807;
+
+  MostRate = 1000000000;   (* so that rate times time fits a number *)   (* LIMITS.md#sum-in-a-number *)
+  GoodbyeMillis = 1000;   (* LIMITS.md#goodbye *)
+  BlockSize = 8192;   (* LIMITS.md#pieces *)
+  Token = 1;
+
+TYPE
+  (** How to connect and send. Call Defaults first, and then change what you need.
+      port: 25. user and password: no login if user is empty. helloName: the domain of this computer, which the server
+      wants to hear; it may be empty only for a server on this computer. nameServers: numeric addresses with spaces
+      between; if empty, those of the system.
+      protection: Automatic, which means in the clear to a server on this computer and only through TLS to any other.
+      roots: whom to trust. If you never touch it, those whom the system trusts. For a server
+      with a certificate of your own load the file of your authority straight into it: Certificates.LoadFile(path,
+      options.roots, at). If that fails, nobody is trusted and never the system's instead: the call gives NotSecure,
+      also if you did not look at the status of LoadFile. Do not load into another variable and copy it only after
+      success, for then the system's stay. allowUnencryptedPassword: FALSE, so that with Unprotected the password goes
+      only to this computer.
+      timeoutMillis: 60000 for connecting, protecting and logging in together, and then for each step of a message.
+      answerMillis: 600000 for the answer after the last byte; a server may look through a message first, and one that
+      is not waited for may arrive twice. leastRate: 1024 bytes a second of a message, on average over timeoutMillis.
+      longestMillis: Unlimited; the call ends after this long, whatever moves on the connection. Building the message is
+      not cut off: with many megabytes the call ends only when that is done. *)
+  Options* = RECORD
+    port*: INTEGER;                      (* 25 *)
+    timeoutMillis*: INTEGER;             (* 60000 for connecting, protecting and logging in together, and then for each step of a message: its sender, each
+                                            receiver, its beginning. The message itself goes on as long as leastRate leaves in each such time. *)
+    answerMillis*: INTEGER;              (* 600000 for the answer after the last byte. A server may need long to look through a message, and one that is
+                                            not waited for may arrive twice. After it the status is DeliveryUnknown. *)
+    leastRate*: INTEGER;                 (* 1024 bytes a second, on average over timeoutMillis. Only what is sent of a message counts. *)
+    longestMillis*: INTEGER;             (* Unlimited. The call ends after this long, whatever moves on the connection: 5000 to be back within 5 s. Building
+                                            a message is not cut off. *)
+    user*, password*: STRING;            (* no login if user is empty *)
+    helloName*: STRING;                  (* the domain of this computer. May be empty only for a server on this computer. *)
+    nameServers*: STRING;                (* numeric addresses with spaces between. If empty, those of the system. *)
+    protection*: INTEGER;                (* Automatic *)
+    roots*: Certificates.List;           (* whom to trust. If empty, whom the system trusts. *)
+    allowUnencryptedPassword*: BOOLEAN   (* FALSE: with Unprotected, the password goes only to this computer *)
+  END;
+
+  (** What became of a message. status is what the call returned. code and answer are the last words of the server, 0
+      and "" if there were none: foreign text, in printable ASCII. Where they repeat a part of the password after it was sent, that and
+      all before it in the same answer is left out. reason says why TLS failed. recipients holds count of
+      them in the order of Mail.Recipient, each with its own address, status, code and answer, and accepted counts those
+      that the server took. count is 0 if the message was never offered to the server. *)
+  Report* = P.Result;
+
+  (** A connection. Copies are the same connection, and all see it closed. *)
+  Client* = RECORD id: INTEGER END;
+
+  Handle = POINTER TO State;
+  State = RECORD
+    id: INTEGER; open, watched: BOOLEAN;
+    stream: Stream.Stream; events: E.Handle; host: STRING; tls: Stream.Options; reason: STRING;
+    timeout, answer, rate, longest: INTEGER; due, last: Time.Instant;
+    hasLast, single: BOOLEAN;            (* last is the end of the call. single: Open, Deliver and Close are one call. *)
+    moved, place: INTEGER;               (* bytes of the message that left in this period, and where the message was *)
+    session: P.Session; next: Handle
+  END;
+
+VAR links: Handle; lastId: INTEGER;
+
+(* ---- The connection ---- *)
+
+(* Identities are never used twice, so a stale copy finds nothing. *)
+PROCEDURE Find(id: INTEGER): Handle;
+VAR s: Handle;
+BEGIN s := links; WHILE (s # NIL) & (s.id # id) DO s := s.next END
+RETURN s
+END Find;
+
+(* A new period of the call, but never past its end. *)
+PROCEDURE SetPeriod(s: Handle; millis: INTEGER);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN
+  Time.Now(clock, now); s.moved := 0; ASSERT(Time.Milliseconds(millis, delay)); ASSERT(Time.Deadline(now, delay, s.due));
+  IF s.hasLast & Time.Expired(s.due, s.last) THEN s.due := s.last END
+END SetPeriod;
+
+(* The start of a call. A longestMillis that no clock can count to is no end. *)
+PROCEDURE Begin(s: Handle; millis: INTEGER);
+VAR clock: Time.Clock; now: Time.Instant; delay: Time.Duration;
+BEGIN
+  IF ~s.single THEN Time.Now(clock, now); s.hasLast := Time.Milliseconds(s.longest, delay) & Time.Deadline(now, delay, s.last) END;
+  s.place := P.Place(s.session); SetPeriod(s, millis)
+END Begin;
+
+PROCEDURE IsOver(s: Handle): BOOLEAN;
+VAR clock: Time.Clock; now: Time.Instant;
+BEGIN Time.Now(clock, now)
+RETURN Time.Expired(now, s.due)
+END IsOver;
+
+(* Whether there is time left. A new period begins when the message has come forward, and when enough of it moved in the
+   last one: the line is slow, but the server is there. *)
+PROCEDURE InTime(s: Handle): BOOLEAN;
+VAR place: INTEGER;
+BEGIN
+  place := P.Place(s.session);
+  IF place # s.place THEN s.place := place; IF P.IsUnanswered(s.session) THEN SetPeriod(s, s.answer) ELSE SetPeriod(s, s.timeout) END
+  ELSIF IsOver(s) & (s.moved * 1000 >= s.rate * s.timeout) THEN SetPeriod(s, s.timeout) END   (* LIMITS.md#usual-times *)
+RETURN ~IsOver(s)
+END InTime;
+
+(* Wait until the stream may be ready or the time is over. FALSE if the system cannot. *)
+PROCEDURE Await(s: Handle; interest: INTEGER): BOOLEAN;
+VAR status: INTEGER;
+BEGIN status := Stream.Await(s.events, s.stream, interest, Token, s.due)
+RETURN (status = IO.Ok) OR (status = Stream.TimedOut)
+END Await;
+
+(* What the system says about closing changes nothing for anyone. *)
+PROCEDURE HangUp(s: Handle);
+VAR ignored: INTEGER;
+BEGIN
+  IF s.open THEN
+    s.open := FALSE; IF Stream.IsProtected(s.stream) THEN ignored := Stream.ShutdownWrite(s.stream) END; ignored := Stream.Close(s.stream); IF s.watched THEN ignored := E.Close(s.events) END
+  END
+END HangUp;
+
+(* Take in what has arrived. FALSE if nothing had. *)
+PROCEDURE Take(s: Handle): BOOLEAN;
+VAR block: ARRAY BlockSize OF BYTE; code, n: INTEGER;
+BEGIN
+  code := Stream.ReadSome(s.stream, block, 0, BlockSize, n);
+  IF code = IO.Ok THEN P.Feed(s.session, block, n) ELSIF code # IO.WouldBlock THEN IF code = Stream.NotSecure THEN s.reason := Stream.Explain(s.stream) END; P.Stop(s.session, Lost) END
+RETURN code # IO.WouldBlock
+END Take;
+
+(* Change to TLS, and check who the server is. Ok, TimedOut or NotSecure. *)
+PROCEDURE Protect(s: Handle): INTEGER;
+VAR code, status: INTEGER;
+BEGIN
+  code := Stream.Secure(s.stream, s.host, s.tls, 0); IF code = IO.Ok THEN code := Stream.Finish(s.stream) END;
+  WHILE code = IO.WouldBlock DO
+    code := Stream.Await(s.events, s.stream, Stream.Readable, Token, s.due); IF code = IO.Ok THEN code := Stream.Finish(s.stream) END
+  END;
+  IF code = IO.Ok THEN status := Ok ELSIF code = Stream.TimedOut THEN status := TimedOut ELSE status := NotSecure; s.reason := Stream.Explain(s.stream) END
+RETURN status
+END Protect;
+
+(* Go on until there is nothing to send and nothing to wait for. Then the connection is ready for the next message, or
+   it is closed. *)
+PROCEDURE Run(s: Handle);
+VAR block: ARRAY BlockSize OF BYTE; code, n, gone, step, status: INTEGER; stuck: BOOLEAN;
+BEGIN
+  step := P.Step(s.session);
+  WHILE (step = P.Sending) OR (step = P.Waiting) OR (step = P.Upgrading) DO
+    IF ~InTime(s) THEN P.Stop(s.session, TimedOut)
+    ELSIF step = P.Upgrading THEN
+      (* What was read from the stream is used up: Feed takes a byte behind the server's consent for an attack. *)
+      status := Protect(s); IF status = Ok THEN status := P.Secured(s.session) ELSE P.Stop(s.session, status) END
+    ELSIF (step = P.Sending) & ~stuck THEN
+      P.Output(s.session, block, n); code := Stream.WriteSome(s.stream, block, 0, n, gone); IF P.IsDelivering(s.session) THEN INC(s.moved, gone) END; P.Sent(s.session, gone);
+      IF code = IO.WouldBlock THEN
+        (* A server may refuse the message before its end, and read no more. *)
+        IF ~Take(s) & ~Await(s, Stream.Both) THEN P.Stop(s.session, Lost) END
+      ELSIF code # IO.Ok THEN
+        (* It may have said why. *)
+        stuck := TRUE
+      END
+    ELSIF ~Take(s) & ~Await(s, Stream.Readable) THEN P.Stop(s.session, Lost) END;
+    step := P.Step(s.session)
+  END;
+  IF step # P.Ready THEN HangUp(s) END
+END Run;
+
+(* ---- Opening ---- *)
+
+(** Fill in the usual options. Call it first, then change what you need. *)
+PROCEDURE Defaults*(VAR options: Options);
+VAR blank: Options;
+BEGIN options := blank; options.port := 25; options.timeoutMillis := 60000; options.answerMillis := 600000; options.leastRate := 1024; options.longestMillis := Unlimited   (* LIMITS.md#usual-times *)
+END Defaults;
+
+(* The connection stands. Make TLS if it comes first, and begin to talk. *)
+PROCEDURE Greet(s: Handle; VAR c: Client; VAR setup: P.Setup; first: BOOLEAN; VAR report: Report): INTEGER;
+VAR status, code: INTEGER;
+BEGIN
+  s.watched := S.FromHost(E.Create(s.events)) = IO.Ok; code := IO.Failed; IF s.watched THEN code := Stream.Watch(s.events, s.stream, Stream.Both, Token) END;
+  (* On a stream of the caller's own the greeting may be here already. Failed is the refusal of the system. *)
+  IF code = Stream.DataWaiting THEN code := IO.Ok END;
+  IF code = IO.Failed THEN status := NoMemory
+  ELSIF code # IO.Ok THEN status := NoConnection
+  ELSE
+    status := Ok; IF first & ~setup.isProtected THEN status := Protect(s); setup.isProtected := TRUE END;
+    IF status = Ok THEN status := P.Open(s.session, setup) END;
+    IF status = Ok THEN
+      Run(s); P.LastAnswer(s.session, report.code, report.answer);
+      IF s.open THEN INC(lastId); s.id := lastId; s.next := links; links := s; c.id := s.id ELSE status := P.Failure(s.session) END
+    END;
+    report.reason := s.reason
+  END
+RETURN status
+END Greet;
+
+(* tls: the connection may become a protected one. Authorities of the caller's own that could not be loaded are told
+   before anything is tried, and reason has the sentence. *)
+PROCEDURE New(c: Client; host: STRING; options: Options; tls: BOOLEAN; VAR s: Handle; VAR reason: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF Find(c.id) # NIL THEN status := InvalidState
+  ELSIF (options.port < 1) OR (options.port > 65535) OR (options.timeoutMillis < 1) OR (options.timeoutMillis > Time.MaxWaitMillis) OR (options.answerMillis < 1) OR (options.answerMillis > Time.MaxWaitMillis)   (* LIMITS.md#fixed-by-the-standard *)
+     OR (options.leastRate < 1) OR (options.leastRate > MostRate) OR (options.longestMillis < 1) OR (options.protection < Automatic) OR (options.protection > Unprotected) THEN status := InvalidRange
+  ELSE
+    NEW(s); IF s = NIL THEN status := NoMemory ELSE s.host := host; Stream.Defaults(s.tls); s.tls.roots := options.roots; s.timeout := options.timeoutMillis; s.answer := options.answerMillis; s.rate := options.leastRate; s.longest := options.longestMillis; Begin(s, s.timeout) END
+  END;
+  IF (status = Ok) & tls & (Stream.CheckRoots(s.tls, reason) # IO.Ok) THEN status := NotSecure; FREE(s) END
+RETURN status
+END New;
+
+PROCEDURE Prepare(options: Options; VAR setup: P.Setup);
+BEGIN setup.helloName := options.helloName; IF LEN(setup.helloName) = 0 THEN setup.helloName := "[127.0.0.1]" END; setup.user := options.user; setup.password := options.password;
+  setup.startTLS := (options.protection = StartTLS) OR (options.protection = Automatic)
+END Prepare;
+
+(** Connect, protect the connection and log in. Several messages can then go over one connection. host is a name or a numeric
+   address, and with TLS the certificate of the server must be for it. *)
+PROCEDURE Open*(VAR c: Client; host: STRING; options: Options; VAR report: Report): INTEGER;
+VAR s: Handle; status, code: INTEGER; o: Dial.Options; tcp: TCP.Stream; dialled: Dial.Report; fresh: Report; setup: P.Setup; probe: P.Session;
+BEGIN
+  Prepare(options, setup); status := P.Open(probe, setup); P.Stop(probe, Lost);
+  IF status = Ok THEN status := New(c, host, options, options.protection # Unprotected, s, fresh.reason) END;
+  IF status = Ok THEN
+    Dial.Defaults(o); o.millis := options.timeoutMillis; IF options.longestMillis < o.millis THEN o.millis := options.longestMillis END; o.lookup.servers := options.nameServers;
+    o.loopbackOnly := (options.protection = Unprotected) & (LEN(options.user) > 0) & ~options.allowUnencryptedPassword;
+    code := Dial.Connect(tcp, host, options.port, o, dialled);
+    IF code = Dial.Ok THEN
+      IF (options.protection = Automatic) & dialled.loopback THEN setup.startTLS := FALSE END;
+      IF (LEN(options.helloName) = 0) & (IP.Family(dialled.address) = 6) THEN setup.helloName := "[IPv6:::1]" END;
+      IF ~dialled.loopback & (LEN(options.helloName) = 0) THEN status := NoHelloName; code := TCP.Close(tcp)
+      ELSIF Stream.Plain(s.stream, tcp) # IO.Ok THEN status := NoMemory; code := TCP.Close(tcp)
+      ELSE s.open := TRUE; status := Greet(s, c, setup, options.protection = FromStart, fresh) END
+    ELSIF code = Dial.NotAllowed THEN status := NotEncrypted
+    ELSIF code = Dial.TimedOut THEN status := TimedOut
+    ELSIF code = Dial.InvalidRange THEN status := InvalidRange
+    ELSIF code = Dial.NoHost THEN
+      status := NoHost; IF (dialled.lookup = DNS.InvalidName) OR (dialled.lookup = DNS.NotASCII) THEN status := Syntax ELSIF dialled.lookup = DNS.InvalidRange THEN status := InvalidRange END
+    ELSE status := NoConnection END;
+    IF status # Ok THEN HangUp(s); FREE(s) END
+  END;
+  fresh.status := status; report := fresh
+RETURN status
+END Open;
+
+(** As Open, over a stream that is already connected. The stream belongs to the client from here on, also if this fails.
+    Take it out of your own loop first (Unwatch): a stream that is still watched gives NoConnection.
+    If it is protected already, it is used as it is. If not, options.protection counts, and host is the name that the
+    certificate must be for.
+    Nothing here can tell where the stream leads, so Automatic means StartTLS. Nobody can listen in your tunnel? Then
+    say so with Unprotected and allowUnencryptedPassword. For the same reason helloName may not be empty. *)
+PROCEDURE OpenOver*(VAR c: Client; VAR stream: Stream.Stream; host: STRING; options: Options; VAR report: Report): INTEGER;
+VAR s: Handle; status, ignored: INTEGER; setup: P.Setup; fresh: Report; none: Stream.Stream;
+BEGIN
+  Prepare(options, setup); status := New(c, host, options, ~Stream.IsProtected(stream) & (options.protection # Unprotected), s, fresh.reason);
+  IF status = Ok THEN
+    s.stream := stream; s.open := TRUE; stream := none; setup.isProtected := Stream.IsProtected(s.stream);
+    IF ~setup.isProtected & (options.protection = Unprotected) & (LEN(options.user) > 0) & ~options.allowUnencryptedPassword THEN status := NotEncrypted
+    ELSIF LEN(options.helloName) = 0 THEN status := NoHelloName
+    ELSE status := Greet(s, c, setup, options.protection = FromStart, fresh) END;
+    IF status # Ok THEN HangUp(s); FREE(s) END
+  ELSE ignored := Stream.Close(stream) END;
+  fresh.status := status; report := fresh
+RETURN status
+END OpenOver;
+
+(* ---- Delivering ---- *)
+
+(** Hand over one message. Whatever becomes of it, the connection is afterwards ready for the next one, or closed, and then
+   the next call gives Closed. *)
+PROCEDURE Deliver*(VAR c: Client; m: Mail.Message; VAR report: Report): INTEGER;
+VAR s: Handle; status: INTEGER; fresh: Report; quiet: BOOLEAN;
+BEGIN
+  s := Find(c.id); status := Closed;
+  IF (s # NIL) & s.open THEN
+    (* The server may have closed the connection while nobody used it. *)
+    quiet := ~Take(s);
+    IF ~quiet & (P.Step(s.session) # P.Ready) THEN status := P.Failure(s.session); P.LastAnswer(s.session, fresh.code, fresh.answer); fresh.reason := s.reason; HangUp(s)
+    ELSE
+      status := P.Deliver(s.session, m);
+      (* The time that a large message takes to build does not count. *)
+      IF status = Ok THEN Begin(s, s.timeout); Run(s); P.Delivered(s.session, fresh); status := fresh.status; fresh.reason := s.reason
+      ELSIF P.Step(s.session) = P.Over THEN P.LastAnswer(s.session, fresh.code, fresh.answer); HangUp(s) END
+    END
+  END;
+  fresh.status := status; report := fresh
+RETURN status
+END Deliver;
+
+(** Say goodbye, for a second at most, and close. Does nothing to a client without a connection. *)
+PROCEDURE Close*(VAR c: Client);
+VAR s, p: Handle; millis: INTEGER;
+BEGIN
+  s := Find(c.id);
+  IF s # NIL THEN
+    IF s.open & (P.Quit(s.session) = Ok) THEN millis := s.timeout; IF millis > GoodbyeMillis THEN millis := GoodbyeMillis END; Begin(s, millis); Run(s) END;
+    HangUp(s);
+    IF links = s THEN links := s.next ELSE p := links; WHILE p.next # s DO p := p.next END; p.next := s.next END;
+    FREE(s)
+  END;
+  c.id := 0
+END Close;
+
+(** Connect, deliver one message and close: one call, also for longestMillis. Nothing is ever sent a second time by itself. *)
+PROCEDURE SendWith*(host: STRING; m: Mail.Message; options: Options; VAR report: Report): INTEGER;
+VAR c: Client; s: Handle; status: INTEGER;
+BEGIN
+  status := Open(c, host, options, report);
+  IF status = Ok THEN s := Find(c.id); s.single := TRUE; status := Deliver(c, m, report); Close(c) END
+RETURN status
+END SendWith;
+
+(** As SendWith, with the default options: port 25, without a login. For a server on this computer. *)
+PROCEDURE Send*(host: STRING; m: Mail.Message; VAR report: Report): INTEGER;
+VAR options: Options;
+BEGIN Defaults(options)
+RETURN SendWith(host, m, options, report)
+END Send;
+
+(** A status in words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR text: STRING;
+BEGIN
+  CASE status OF
+    SomeRefused: text := "the server did not take every receiver"
+  | Refused: text := "the server refused the message"
+  | TryLater: text := "the server does not take the message now"
+  | DeliveryUnknown: text := "the message was sent, but no answer came: it may arrive or not"
+  | Denied: text := "the server refused the user or the password"
+  | NotEncrypted: text := "the connection would not be encrypted, and the options do not allow that"
+  | NotSecure: text := "the connection to the server could not be protected"
+  | NoHost: text := "the name of the server has no address"
+  | NoConnection: text := "there is no connection to the server, or the system could not try"
+  | TimedOut: text := "the server took too long"
+  | Lost: text := "the connection broke before the message was sent"
+  | Corrupt: text := "the other side does not speak SMTP"
+  | Closed: text := "the client has no connection"
+  | InvalidRange: text := "a port, a time or a name server that makes no sense"
+  | InvalidState: text := "the client already has a connection"
+  | NoMemory: text := "there is not enough memory, or the system has no room for one more connection"
+  | NoHelloName: text := "the server is not on this computer: set helloName in the options to the domain of this computer"
+  | Unsupported: text := "something this library cannot do, such as the login that the server wants"
+  ELSE text := Mail.Describe(status) END
+RETURN text
+END Describe;
+END SMTP.

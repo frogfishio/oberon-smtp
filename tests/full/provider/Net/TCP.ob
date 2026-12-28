@@ -1,0 +1,178 @@
+MODULE Net.TCP;
+(* Takes the place of the real module in one test: a server that follows a script. It reads only what the script says, and the
+   system between it and the client holds 65536 bytes in each direction, so a message of 200000 bytes is already too much. *)
+IMPORT IP := Net.IP, IO, Bytes, M := Bytes.Managed, Time;
+
+CONST
+  (* The test asks for this name, so that it is not built with the real module, which does not have it. *)
+  StandInOfThisTest* = TRUE;
+  (* What TLS.Stream calls DataWaiting: there is no need to wait. *)
+  Now = 100;
+  (* What the system holds unread in each direction, and the steps of a script. *)
+  Between = 65536; MostSteps = 60;
+  Hearing = 1; Taking = 2; Saying = 3; Pausing = 4; Ending = 5; Hanging = 6; Resting = 7;
+
+TYPE Listener* = RECORD none: INTEGER END;
+     Stream* = RECORD none: INTEGER END;
+
+VAR
+  (* What the client wrote since the last Take, how much of that the server has heard, what it says in all, how much of that has
+     left, and how much the client has read. *)
+  got, says: BYTES; heard, sent, reads: INTEGER;
+  steps: ARRAY MostSteps OF RECORD what, count: INTEGER END; count, at, left: INTEGER;
+  waits, ended, gone: BOOLEAN; until: Time.Instant; refuses: BOOLEAN;
+
+(* ---- The script ---- *)
+
+(* A new script. The next connection follows it, and the clock is that of the test: see Time. *)
+PROCEDURE Script*;
+VAR none: BYTES;
+BEGIN
+  Time.Take(TRUE); got := none; says := none; heard := 0; sent := 0; reads := 0; count := 0; at := 0; waits := FALSE; ended := FALSE; gone := FALSE; refuses := FALSE
+END Script;
+
+(* The system has no room to wait for one more connection. *)
+PROCEDURE Refuse*;
+BEGIN refuses := TRUE
+END Refuse;
+
+PROCEDURE Add(what, size: INTEGER);
+BEGIN ASSERT(count < MostSteps); steps[count].what := what; steps[count].count := size; INC(count); left := steps[0].count
+END Add;
+
+PROCEDURE Hear*(bytes: INTEGER);
+BEGIN Add(Hearing, bytes)
+END Hear;
+
+(* Hear whatever the client has written when it waits, and forget it. *)
+PROCEDURE Take*;
+BEGIN Add(Taking, 0)
+END Take;
+
+PROCEDURE Say*(data: BYTES);
+BEGIN says := says + data; Add(Saying, LEN(data))
+END Say;
+
+PROCEDURE Pause*(millis: INTEGER);
+BEGIN Add(Pausing, millis)
+END Pause;
+
+(* Say that no more comes, and stay. *)
+PROCEDURE End*;
+BEGIN Add(Ending, 0)
+END End;
+
+PROCEDURE Hang*;
+BEGIN Add(Hanging, 0)
+END Hang;
+
+(* What follows happens while the client is not in a call: at Arrive. *)
+PROCEDURE Rest*;
+BEGIN Add(Resting, 0)
+END Rest;
+
+(* What the client wrote since the last Take, and how much of that the server heard. *)
+PROCEDURE Got*(): BYTES;
+RETURN got
+END Got;
+
+PROCEDURE Heard*(): INTEGER;
+RETURN heard
+END Heard;
+
+PROCEDURE Least(a, b: INTEGER): INTEGER;
+RETURN a - (a - b) * ORD(a > b)
+END Least;
+
+(* Go on with the script as far as it goes now. *)
+PROCEDURE Advance;
+VAR n: INTEGER; more: BOOLEAN; clock: Time.Clock; now: Time.Instant; delay: Time.Duration; none: BYTES;
+BEGIN
+  more := TRUE;
+  WHILE more & (at < count) DO
+    CASE steps[at].what OF
+      Hearing: n := Least(left, LEN(got) - heard); INC(heard, n); DEC(left, n); more := left = 0
+    | Taking: more := LEN(got) > heard; IF more THEN got := none; heard := 0 END
+    | Saying: n := Least(left, Between - (sent - reads)); INC(sent, n); DEC(left, n); more := left = 0
+    | Pausing:
+        Time.Now(clock, now); IF ~waits THEN waits := TRUE; ASSERT(Time.Milliseconds(left, delay)); ASSERT(Time.Deadline(now, delay, until)) END;
+        more := Time.Expired(now, until); waits := ~more
+    | Resting: more := FALSE
+    | Ending: ended := TRUE
+    | Hanging: ended := TRUE; gone := TRUE
+    END;
+    IF more THEN INC(at); IF at < count THEN left := steps[at].count END END
+  END
+END Advance;
+
+(* The rest of the script, up to its end: what the server does now has arrived when the client is called next. Pauses take only
+   time on the clock of the test. *)
+PROCEDURE Arrive*;
+VAR delay: Time.Duration; ignored: INTEGER;
+BEGIN
+  Advance; ASSERT((at < count) & (steps[at].what = Resting)); INC(at); IF at < count THEN left := steps[at].count END; Advance;
+  WHILE waits DO Time.Rest(TRUE, until); ASSERT(Time.Seconds(60, delay)); ignored := Time.WaitMillis(delay); Advance END;
+  ASSERT(at = count)
+END Arrive;
+
+(* Whether the client that waits for this may go on. If not, it waits for the end of a pause, or in vain until its time is over.
+   The server does something only here, so the client has always found first that it can neither read nor write. *)
+PROCEDURE Ready(readable, writable: BOOLEAN): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := IO.Ok;
+  Time.Look; Advance;
+  IF readable & ((reads < sent) OR ended) OR writable & ((LEN(got) - heard < Between) OR gone) THEN status := Now ELSE Time.Rest(waits, until) END
+RETURN status
+END Ready;
+
+PROCEDURE Read(VAR dst: ARRAY OF BYTE; start, size: INTEGER; VAR n: INTEGER): INTEGER;
+VAR i, code: INTEGER;
+BEGIN
+  n := Least(size, sent - reads); FOR i := 0 TO n - 1 DO dst[start + i] := says[reads + i] END; INC(reads, n);
+  IF n > 0 THEN code := IO.Ok ELSIF ended THEN code := IO.End ELSE code := IO.WouldBlock END
+RETURN code
+END Read;
+
+PROCEDURE Write(src: ARRAY OF BYTE; start, size: INTEGER; VAR n: INTEGER): INTEGER;
+VAR code: INTEGER; part: Bytes.Range; piece: BYTES;
+BEGIN
+  n := 0; code := IO.WouldBlock;
+  IF gone THEN code := IO.Failed
+  ELSIF LEN(got) - heard < Between THEN
+    n := Least(size, Between - (LEN(got) - heard)); part.start := start; part.count := n;
+    ASSERT(M.FreezeRange(src, LEN(src), part, piece) = M.Ok); got := got + piece; code := IO.Ok
+  END
+RETURN code
+END Write;
+
+(* ---- What the client calls ---- *)
+
+PROCEDURE Connect*(VAR stream: Stream; remote: IP.Endpoint): INTEGER;
+RETURN IO.Ok
+END Connect;
+
+PROCEDURE Finish*(VAR stream: Stream): INTEGER;
+RETURN IO.Ok
+END Finish;
+
+PROCEDURE SetNoDelay*(VAR stream: Stream; enabled: BOOLEAN): INTEGER;
+RETURN IO.Ok
+END SetNoDelay;
+
+PROCEDURE ReadSome*(VAR stream: Stream; VAR dst: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+RETURN Read(dst, start, count, n)
+END ReadSome;
+
+PROCEDURE WriteSome*(VAR stream: Stream; src: ARRAY OF BYTE; start, count: INTEGER; VAR n: INTEGER): INTEGER;
+RETURN Write(src, start, count, n)
+END WriteSome;
+
+PROCEDURE ShutdownWrite*(VAR stream: Stream): INTEGER;
+RETURN IO.Ok
+END ShutdownWrite;
+
+PROCEDURE Close*(VAR stream: Stream): INTEGER;
+RETURN IO.Ok
+END Close;
+END Net.TCP.

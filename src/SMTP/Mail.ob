@@ -1,0 +1,357 @@
+(** Build one message. A Message is a plain value: assign it, keep it, send it more than once. An address, a name, a
+   subject or a header with a line end, a NUL or another control character is refused with Syntax. A call that fails
+   changes nothing. *)
+MODULE SMTP.Mail;
+IMPORT H := SMTP.Header, MIME, Random := Crypto.Random, Time, T := Text, M := Bytes.Managed;
+
+CONST
+  (** Done. *)
+  Ok* = 0;
+  (** A control character, or not an address, a header name or a content type. Nothing is cleaned in silence. *)
+  Syntax* = 1;
+  (** An address or a content type that this library cannot send: an address outside ASCII, with quotes or with a number
+      for a domain, or a type multipart or message. *)
+  Unsupported* = 2;
+  (** Over one of the limits below, or an address over 254 characters. *)
+  TooLarge* = 3;
+  (** Start was not called, or failed. *)
+  Missing* = 4;
+  (** A header that this module writes itself, or that only servers write. *)
+  Reserved* = 5;
+  (** The system gave no random numbers for the Message-ID. *)
+  NoRandom* = 6;
+  (** The system does not know the date. *)
+  NoClock* = 7;
+  (** The most receivers of one message, in To, CC and BCC together. *)
+  MaxRecipients* = 100;   (* LIMITS.md#receivers *)
+  (** The most files in one message. *)
+  MaxAttachments* = 100;   (* LIMITS.md#attachments *)
+  (** The most characters in the name of a person. *)
+  MaxName* = 256;   (* LIMITS.md#names-and-subjects *)
+  (** The most characters in a subject. *)
+  MaxSubject* = 4096;   (* LIMITS.md#names-and-subjects *)
+  (** The most bytes in the name of a file, in UTF-8. *)
+  MaxFileName* = 255;   (* LIMITS.md#names-and-subjects *)
+  (** The most bytes in all calls of Header together. *)
+  MaxHeaders* = 65536;   (* LIMITS.md#other-headers *)
+
+  ToList = 0;
+  CCList = 1;
+  BCCList = 2;
+
+TYPE
+  Person = RECORD address, name: STRING; list: INTEGER END;
+  File = RECORD name, contentType: STRING; data: BYTES END;
+  (** A message that is being built. Assign it to keep a copy, change the copy, send it twice. *)
+  Message* = RECORD
+    started, hasText, hasHTML: BOOLEAN;
+    from, reply: Person; date, id: STRING;
+    person: ARRAY MaxRecipients OF Person; persons: INTEGER;
+    once: ARRAY MaxRecipients OF STRING; receivers: INTEGER;        (* each address once *)
+    subject, extra: STRING; text, html: BYTES;
+    file: ARRAY MaxAttachments OF File; files: INTEGER
+  END;
+
+(* ---- Who and what ---- *)
+
+PROCEDURE Check(address, name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := H.CheckAddress(address);
+  IF ~H.IsSafe(name) THEN status := Syntax ELSIF (status = Ok) & (LEN(name) > MaxName) THEN status := TooLarge END
+RETURN status
+END Check;
+
+(** A new message, with the date of now and a new Message-ID. address is who sends it, such as ann@example.org. name is
+   what readers see, or "". Whatever m was before is gone. *)
+PROCEDURE Start*(VAR m: Message; address, name: STRING): INTEGER;
+VAR fresh: Message; status, i: INTEGER; random: ARRAY 16 OF BYTE; clock: Time.Clock; now: Time.Timestamp; id: STRING;   (* LIMITS.md#message-id *)
+BEGIN
+  status := Check(address, name);
+  IF status = Ok THEN
+    Time.Wall(clock, now);
+    IF Time.UnixNanos(now) <= 0 THEN status := NoClock
+    ELSIF Random.Fill(random) # Random.Ok THEN status := NoRandom
+    ELSE
+      FOR i := 0 TO 15 DO id := id + (STR(CHR(97 + random[i] DIV 16)) + STR(CHR(97 + random[i] MOD 16))) END;   (* LIMITS.md#message-id *)
+      fresh.id := id + "@" + H.Domain(address); fresh.date := H.Date(Time.UnixNanos(now) DIV 1000000000);
+      fresh.from.address := address; fresh.from.name := name; fresh.started := TRUE; m := fresh
+    END
+  END
+RETURN status
+END Start;
+
+PROCEDURE Add(VAR m: Message; list: INTEGER; address, name: STRING): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  status := Check(address, name);
+  IF ~m.started THEN status := Missing
+  ELSIF (status = Ok) & (m.persons = MaxRecipients) THEN status := TooLarge
+  ELSIF status = Ok THEN
+    m.person[m.persons].address := address; m.person[m.persons].name := name; m.person[m.persons].list := list; INC(m.persons);
+    i := 0; WHILE (i < m.receivers) & ~H.SameAddress(m.once[i], address) DO INC(i) END;
+    IF i = m.receivers THEN m.once[i] := address; INC(m.receivers) END
+  END
+RETURN status
+END Add;
+
+(** One more receiver, whom every reader sees. name is what they see, or "". *)
+PROCEDURE To*(VAR m: Message; address, name: STRING): INTEGER;
+RETURN Add(m, ToList, address, name)
+END To;
+
+(** One more receiver of a copy, whom every reader sees. name is what they see, or "". *)
+PROCEDURE CC*(VAR m: Message; address, name: STRING): INTEGER;
+RETURN Add(m, CCList, address, name)
+END CC;
+
+(** One more receiver whom nobody sees: nothing in the message names them. *)
+PROCEDURE BCC*(VAR m: Message; address, name: STRING): INTEGER;
+RETURN Add(m, BCCList, address, name)
+END BCC;
+
+(** Where answers go, if not to the sender. A second call replaces the first. *)
+PROCEDURE ReplyTo*(VAR m: Message; address, name: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Check(address, name);
+  IF ~m.started THEN status := Missing ELSIF status = Ok THEN m.reply.address := address; m.reply.name := name END
+RETURN status
+END ReplyTo;
+
+(** The subject. A second call replaces the first, and "" takes it away. *)
+PROCEDURE Subject*(VAR m: Message; text: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Ok;
+  IF ~m.started THEN status := Missing ELSIF ~H.IsSafe(text) THEN status := Syntax ELSIF LEN(text) > MaxSubject THEN status := TooLarge
+  ELSE m.subject := text END
+RETURN status
+END Subject;
+
+(* ---- The content ---- *)
+
+(* The text in UTF-8, with CR LF for each CR LF, lone CR and lone LF. *)
+PROCEDURE Lines(text: STRING): BYTES;
+VAR data, result, piece: BYTES; block: ARRAY 8192 OF BYTE; i, n: INTEGER; b, before: INTEGER;   (* LIMITS.md#pieces *)
+BEGIN
+  data := T.Encode(text);
+  FOR i := 0 TO LEN(data) - 1 DO
+    b := data[i];
+    IF (b # 10) & (b # 13) THEN block[n] := b; INC(n) ELSIF (b = 13) OR (before # 13) THEN block[n] := 13; block[n + 1] := 10; INC(n, 2) END;
+    before := b;
+    IF n > LEN(block) - 2 THEN ASSERT(M.Freeze(block, n, piece) = M.Ok); result := result + piece; n := 0 END
+  END;
+  ASSERT(M.Freeze(block, n, piece) = M.Ok)
+RETURN result + piece
+END Lines;
+
+(** The text for reading. A second call replaces the first. Every line end becomes CR LF. If it does not end with a line
+   end, the reader may see one there. *)
+PROCEDURE Text*(VAR m: Message; text: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN IF m.started THEN m.text := Lines(text); m.hasText := TRUE; status := Ok ELSE status := Missing END
+RETURN status
+END Text;
+
+(** The same content as a page. The reader's program shows one of the two. The rest is as for Text. *)
+PROCEDURE HTML*(VAR m: Message; html: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN IF m.started THEN m.html := Lines(html); m.hasHTML := TRUE; status := Ok ELSE status := Missing END
+RETURN status
+END HTML;
+
+(* The content type in its usual form, or why the file cannot be sent. *)
+PROCEDURE CheckFile(VAR file: File): INTEGER;
+VAR media: MIME.Media; status, at: INTEGER; type: STRING;
+BEGIN
+  type := file.contentType; IF LEN(type) = 0 THEN type := "application/octet-stream" END;
+  IF ~H.IsSafe(file.name) OR ~H.IsSafe(type) OR ~H.IsASCII(type) THEN status := Syntax
+  ELSIF (LEN(type) > 500) OR (T.UTF8Length(file.name) > MaxFileName) THEN status := TooLarge   (* LIMITS.md#content-type *)
+  ELSIF MIME.ParseType(type, media, at) # MIME.Ok THEN status := Syntax
+  (* These may not be sent as Base64, RFC 2045, section 6.4. *)
+  ELSIF MIME.Is(media, "multipart/*") OR MIME.Is(media, "message/*") THEN status := Unsupported
+  ELSE file.contentType := MIME.FormatType(media); status := Ok END
+RETURN status
+END CheckFile;
+
+(** Send a file along. filename is what the reader sees, or "". An empty contentType means application/octet-stream. *)
+PROCEDURE Attach*(VAR m: Message; filename, contentType: STRING; data: BYTES): INTEGER;
+VAR status: INTEGER; file: File;
+BEGIN
+  file.name := filename; file.contentType := contentType; file.data := data; status := CheckFile(file);
+  IF ~m.started THEN status := Missing
+  ELSIF status = Ok THEN IF m.files = MaxAttachments THEN status := TooLarge ELSE m.file[m.files] := file; INC(m.files) END
+  END
+RETURN status
+END Attach;
+
+(* ---- Other headers ---- *)
+
+PROCEDURE IsReserved(name: STRING): BOOLEAN;
+VAR low: STRING;
+BEGIN low := T.LowerASCII(name)
+RETURN T.StartsWith(low, "content-") OR T.Contains(" from to cc bcc reply-to subject date message-id sender mime-version received return-path ", " " + low + " ")
+END IsReserved;
+
+(** Any other header, such as List-Unsubscribe. A second one with the same name is kept too. Text outside ASCII becomes
+   encoded words. Blanks at both ends are left out. Reserved for the headers that this module writes, and for those that only servers write. *)
+PROCEDURE Header*(VAR m: Message; name, value: STRING): INTEGER;
+VAR status, i: INTEGER; l: H.Line; good: BOOLEAN; line, inner: STRING;
+BEGIN
+  good := (LEN(name) > 0) & H.IsSafe(value);
+  i := 0; WHILE (i < LEN(value)) & (value[i] = " ") DO INC(i) END; status := LEN(value); WHILE (status > i) & (value[status - 1] = " ") DO DEC(status) END;
+  ASSERT(T.Substr(value, i, status - i, inner));
+  FOR i := 0 TO LEN(name) - 1 DO good := good & (name[i] > " ") & (name[i] <= "~") & (name[i] # ":") END;
+  IF ~m.started THEN status := Missing
+  ELSIF ~good THEN status := Syntax
+  ELSIF IsReserved(name) THEN status := Reserved
+  ELSIF (LEN(name) > 60) OR (LEN(value) > MaxHeaders) OR H.IsASCII(inner) & (H.Longest(inner) > H.MaxWord) THEN status := TooLarge   (* LIMITS.md#other-headers *)
+  ELSE
+    H.Open(l, name); IF H.IsASCII(inner) THEN H.Plain(l, inner) ELSE H.Encoded(l, inner) END;
+    line := H.Close(l);
+    IF LEN(m.extra) + LEN(line) > MaxHeaders THEN status := TooLarge ELSE m.extra := m.extra + line; status := Ok END
+  END
+RETURN status
+END Header;
+
+(* ---- The whole ---- *)
+
+(** The common case in one call: one receiver, no names, text only. *)
+PROCEDURE Write*(VAR m: Message; from, to, subject, text: STRING): INTEGER;
+VAR status: INTEGER; fresh: Message;
+BEGIN
+  status := Start(fresh, from, "");
+  IF status = Ok THEN status := To(fresh, to, "") END;
+  IF status = Ok THEN status := Subject(fresh, subject) END;
+  IF status = Ok THEN status := Text(fresh, text) END;
+  IF status = Ok THEN m := fresh END
+RETURN status
+END Write;
+
+PROCEDURE One(name: STRING; p: Person): STRING;
+VAR l: H.Line;
+BEGIN
+  H.Open(l, name); H.Phrase(l, p.name);
+  IF LEN(p.name) > 0 THEN H.Token(l, "<" + p.address + ">") ELSE H.Token(l, p.address) END
+RETURN H.Close(l)
+END One;
+
+PROCEDURE Listed(m: Message; name: STRING; list: INTEGER): STRING;
+VAR l: H.Line; i, last: INTEGER; comma, s: STRING;
+BEGIN
+  last := -1; FOR i := 0 TO m.persons - 1 DO IF m.person[i].list = list THEN last := i END END;
+  IF last >= 0 THEN
+    H.Open(l, name); comma := ",";
+    FOR i := 0 TO last DO
+      IF m.person[i].list = list THEN
+        IF i = last THEN comma := "" END; H.Phrase(l, m.person[i].name);
+        IF LEN(m.person[i].name) > 0 THEN H.Token(l, "<" + m.person[i].address + ">" + comma) ELSE H.Token(l, m.person[i].address + comma) END
+      END
+    END;
+    s := H.Close(l)
+  END
+RETURN s
+END Listed;
+
+(* A part or a whole: the headers that say what it is, and its content as it is sent. *)
+PROCEDURE Encoded(type: STRING; encoding: STRING; content: BYTES; VAR head: STRING; VAR body: BYTES);
+VAR l: H.Line;
+BEGIN
+  H.Open(l, "Content-Type"); H.Parameters(l, type); head := H.Close(l) + ("Content-Transfer-Encoding: " + encoding + "\r\n");
+  ASSERT(MIME.Encode(encoding, content, body) = MIME.Ok)
+END Encoded;
+
+(* The boundary starts with =_, which no content can hold: neither quoted-printable nor Base64 can have it. In a header no
+   line can start with it. None of the two is the start of the other. *)
+PROCEDURE Boundary(m: Message; letter: STRING): STRING;
+VAR key: STRING;
+BEGIN ASSERT(T.Substr(m.id, 0, 32, key))
+RETURN "=_" + letter + "_" + key
+END Boundary;
+
+PROCEDURE Append(VAR all: BYTES; boundary, head: STRING; body: BYTES);
+BEGIN all := all + T.Encode("--" + boundary + "\r\n" + head + "\r\n"); all := all + body; all := all + BYTES("\r\n"::bytes)
+END Append;
+
+(* The parts in all become the content of one part. *)
+PROCEDURE Joined(kind, boundary: STRING; all: BYTES; VAR head: STRING; VAR body: BYTES);
+VAR l: H.Line;
+BEGIN
+  H.Open(l, "Content-Type"); H.Parameters(l, "multipart/" + kind + "; boundary=\"" + boundary + "\""); head := H.Close(l);
+  body := all + T.Encode("--" + boundary + "--\r\n")
+END Joined;
+
+PROCEDURE Body(m: Message; VAR head: STRING; VAR body: BYTES);
+VAR all, empty: BYTES; i: INTEGER; boundary: STRING; l: H.Line;
+BEGIN
+  IF m.hasText OR ~m.hasHTML THEN Encoded("text/plain; charset=utf-8", "quoted-printable", m.text, head, body) END;
+  IF m.hasHTML THEN
+    boundary := Boundary(m, "a"); IF m.hasText THEN Append(all, boundary, head, body) END;
+    Encoded("text/html; charset=utf-8", "quoted-printable", m.html, head, body);
+    IF m.hasText THEN Append(all, boundary, head, body); Joined("alternative", boundary, all, head, body) END
+  END;
+  IF m.files > 0 THEN
+    all := empty; boundary := Boundary(m, "m"); IF m.hasText OR m.hasHTML THEN Append(all, boundary, head, body) END;
+    FOR i := 0 TO m.files - 1 DO
+      Encoded(m.file[i].contentType, "base64", m.file[i].data, head, body); H.Open(l, "Content-Disposition"); H.Disposition(l, m.file[i].name);
+      Append(all, boundary, head + H.Close(l), body)
+    END;
+    Joined("mixed", boundary, all, head, body)
+  END
+END Body;
+
+(** The whole message as it is sent, and as it can be saved in an .eml file. The same value always gives the same bytes.
+   Every line ends with CR LF, the last one too, and there is no other CR or LF. All of it is ASCII, and no line has
+   more than 998 characters. Only BCC is not in it. *)
+PROCEDURE Format*(m: Message; VAR data: BYTES): INTEGER;
+VAR status, n: INTEGER; l: H.Line; head, kind: STRING; body: BYTES;
+BEGIN
+  IF ~m.started THEN status := Missing
+  ELSE
+    head := "Date: " + m.date + "\r\n" + One("From", m.from); IF LEN(m.reply.address) > 0 THEN head := head + One("Reply-To", m.reply) END;
+    head := head + Listed(m, "To", ToList); head := head + Listed(m, "Cc", CCList);
+    IF LEN(m.subject) > 0 THEN H.Open(l, "Subject"); H.Unstructured(l, m.subject); head := head + H.Close(l) END;
+    head := head + ("Message-ID: <" + m.id + ">\r\n") + (m.extra + "MIME-Version: 1.0\r\n");
+    Body(m, kind, body); n := LEN(body);
+    data := T.Encode(head + kind + "\r\n") + body;
+    IF (n > 0) & (body[n - 1] # 10) THEN data := data + BYTES("\r\n"::bytes) END;
+    status := Ok
+  END
+RETURN status
+END Format;
+
+(* ---- For the one who sends it ---- *)
+
+(** The address of the sender, as given to Start. *)
+PROCEDURE Sender*(m: Message): STRING;
+RETURN m.from.address
+END Sender;
+
+(** Everyone in To, CC and BCC, each address once. *)
+PROCEDURE RecipientCount*(m: Message): INTEGER;
+RETURN m.receivers
+END RecipientCount;
+
+(** index from 0 to RecipientCount - 1. *)
+PROCEDURE Recipient*(m: Message; index: INTEGER): STRING;
+RETURN m.once[index]
+END Recipient;
+
+(** A status in words. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "all is well"
+  | Syntax: s := "a control character, or not an address, header name or content type"
+  | Unsupported: s := "an address or a content type that cannot be sent"
+  | TooLarge: s := "too long or too many"
+  | Missing: s := "the message has no sender: call Start first"
+  | Reserved: s := "a header that is written automatically"
+  | NoRandom: s := "the system gave no random numbers"
+  | NoClock: s := "the system does not know the date"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+END SMTP.Mail.

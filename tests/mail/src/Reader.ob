@@ -1,0 +1,306 @@
+(* FOR TESTS ONLY. A small reader of messages, written from RFC 5322, 2045 to 2047, 2183 and 2231. It shares no code with
+   SMTP.Mail or MIME, and it is strict: whatever is not as the RFC says ends the test. *)
+MODULE Reader;
+IMPORT Text, M := Bytes.Managed;
+
+TYPE
+  Mailbox* = RECORD name*, address*: STRING END;
+  Mailboxes* = RECORD count*: INTEGER; items*: ARRAY 128 OF Mailbox END;
+  (* The bytes of d from first up to limit. *)
+  Span* = RECORD first*, limit*: INTEGER END;
+  Spans* = RECORD count*: INTEGER; items*: ARRAY 128 OF Span END;
+
+VAR buffer: ARRAY 4000000 OF BYTE; used: INTEGER;
+
+PROCEDURE Clear;
+BEGIN used := 0
+END Clear;
+
+PROCEDURE Put(b: INTEGER);
+BEGIN buffer[used] := b; INC(used)
+END Put;
+
+PROCEDURE Taken(): BYTES;
+VAR b: BYTES;
+BEGIN ASSERT(M.Freeze(buffer, used, b) = M.Ok)
+RETURN b
+END Taken;
+
+PROCEDURE AsText*(b: BYTES): STRING;
+VAR s: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(b, s, at) = 0)
+RETURN s
+END AsText;
+
+PROCEDURE Cut*(d: BYTES; s: Span): BYTES;
+VAR i: INTEGER;
+BEGIN Clear; FOR i := s.first TO s.limit - 1 DO Put(d[i]) END
+RETURN Taken()
+END Cut;
+
+PROCEDURE Whole*(d: BYTES; VAR s: Span);
+BEGIN s.first := 0; s.limit := LEN(d)
+END Whole;
+
+PROCEDURE Low(b: INTEGER): INTEGER;
+BEGIN IF (b >= 65) & (b <= 90) THEN INC(b, 32) END
+RETURN b
+END Low;
+
+PROCEDURE Part(s: STRING; from, limit: INTEGER): STRING;
+VAR r: STRING;
+BEGIN ASSERT(Text.Substr(s, from, limit - from, r))
+RETURN r
+END Part;
+
+(* ---- What holds for every message on the wire ---- *)
+
+(* Only CR LF, at the end too, only ASCII without control characters other than tabs, no line over 998, a head and a blank line. *)
+PROCEDURE CheckWire*(d: BYTES);
+VAR i, line: INTEGER;
+BEGIN
+  ASSERT((LEN(d) > 1) & (d[LEN(d) - 2] = 13) & (d[LEN(d) - 1] = 10));
+  FOR i := 0 TO LEN(d) - 1 DO
+    ASSERT((d[i] >= 32) & (d[i] < 127) OR (d[i] = 9) OR (d[i] = 13) OR (d[i] = 10));
+    IF d[i] = 13 THEN ASSERT((i + 1 < LEN(d)) & (d[i + 1] = 10)) END;
+    IF d[i] = 10 THEN ASSERT((i > 0) & (d[i - 1] = 13)); line := 0 ELSIF d[i] # 13 THEN INC(line); ASSERT(line <= 998) END
+  END
+END CheckWire;
+
+(* ---- Headers ---- *)
+
+(* The next header of s, unfolded: each CR LF before a blank is left out. FALSE at the blank line, and then s is the body. *)
+PROCEDURE NextHeader*(d: BYTES; VAR s: Span; VAR name, value: STRING): BOOLEAN;
+VAR found, more, blank: BOOLEAN; i: INTEGER;
+BEGIN
+  i := s.first; ASSERT(i < s.limit); found := d[i] # 13;
+  IF found THEN
+    Clear; WHILE d[i] # 58 DO ASSERT((d[i] > 32) & (d[i] < 127)); Put(d[i]); INC(i) END; name := AsText(Taken()); ASSERT(LEN(name) > 0);
+    INC(i); Clear; more := TRUE; blank := TRUE;
+    WHILE more DO
+      IF d[i] # 13 THEN blank := blank & (d[i] = 32); Put(d[i]); INC(i)
+      ELSE
+        ASSERT(d[i + 1] = 10); INC(i, 2); more := (i < s.limit) & ((d[i] = 32) OR (d[i] = 9));
+        (* No continued line is blank. *)
+        ASSERT(~blank OR (used = 0) OR more); blank := TRUE
+      END
+    END;
+    value := Text.Trim(AsText(Taken()))
+  ELSE ASSERT(d[i + 1] = 10); INC(i, 2)
+  END;
+  s.first := i
+RETURN found
+END NextHeader;
+
+(* The n-th header of this name, and how many there are. *)
+PROCEDURE Header*(d: BYTES; whole: Span; wanted: STRING; n: INTEGER; VAR value: STRING): INTEGER;
+VAR count: INTEGER; name, v: STRING; s: Span;
+BEGIN
+  s := whole; value := "";
+  WHILE NextHeader(d, s, name, v) DO IF Text.EqualFoldASCII(name, wanted) THEN IF count = n THEN value := v END; INC(count) END END
+RETURN count
+END Header;
+
+PROCEDURE Body*(d: BYTES; VAR s: Span);
+VAR name, value: STRING;
+BEGIN WHILE NextHeader(d, s, name, value) DO END
+END Body;
+
+(* ---- Contents ---- *)
+
+PROCEDURE Hex(b: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (b >= 48) & (b <= 57) THEN n := b - 48 ELSIF (b >= 65) & (b <= 70) THEN n := b - 55 ELSIF (b >= 97) & (b <= 102) THEN n := b - 87 ELSE n := -1 END
+RETURN n
+END Hex;
+
+(* RFC 2045, 6.7. *)
+PROCEDURE Quoted*(d: BYTES; s: Span): BYTES;
+VAR i, line: INTEGER;
+BEGIN
+  Clear; i := s.first;
+  WHILE i < s.limit DO
+    IF d[i] = 13 THEN ASSERT((i = s.first) OR (d[i - 1] # 32) & (d[i - 1] # 9)); Put(13); Put(10); INC(i, 2); line := 0
+    ELSIF d[i] # 61 THEN Put(d[i]); INC(i); INC(line)
+    ELSIF d[i + 1] = 13 THEN INC(i, 3); ASSERT(line < 76); line := 0
+    ELSE ASSERT((Hex(d[i + 1]) >= 0) & (Hex(d[i + 2]) >= 0)); Put(16 * Hex(d[i + 1]) + Hex(d[i + 2])); INC(i, 3); INC(line, 3) END;
+    ASSERT(line <= 76)
+  END
+RETURN Taken()
+END Quoted;
+
+PROCEDURE Digit(b: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN
+  IF (b >= 65) & (b <= 90) THEN n := b - 65 ELSIF (b >= 97) & (b <= 122) THEN n := b - 71 ELSIF (b >= 48) & (b <= 57) THEN n := b + 4
+  ELSIF b = 43 THEN n := 62 ELSIF b = 47 THEN n := 63 ELSE n := -1 END
+RETURN n
+END Digit;
+
+(* RFC 2045, 6.8. *)
+PROCEDURE Base64*(d: BYTES; s: Span): BYTES;
+VAR i, line, held, bits, pads: INTEGER;
+BEGIN
+  Clear;
+  FOR i := s.first TO s.limit - 1 DO
+    IF (d[i] = 13) OR (d[i] = 10) THEN line := 0
+    ELSE
+      INC(line); ASSERT(line <= 76);
+      IF d[i] = 61 THEN INC(pads); ASSERT((held = 0) & (pads * 2 = bits) OR (pads = 1) & (bits = 4) & (held = 0))
+      ELSE
+        ASSERT((pads = 0) & (Digit(d[i]) >= 0)); held := held * 64 + Digit(d[i]); INC(bits, 6);
+        IF bits >= 8 THEN
+          DEC(bits, 8);
+          IF bits = 0 THEN Put(held); held := 0 ELSIF bits = 2 THEN Put(held DIV 4); held := held MOD 4 ELSE Put(held DIV 16); held := held MOD 16 END
+        END
+      END
+    END
+  END;
+  ASSERT((held = 0) & (pads * 2 = bits))
+RETURN Taken()
+END Base64;
+
+(* RFC 2046, 5.1.1. The parts between the lines of this boundary. *)
+PROCEDURE Split*(d: BYTES; s: Span; boundary: STRING; VAR parts: Spans);
+VAR i, k, start: INTEGER; mark: BYTES; same, last: BOOLEAN;
+BEGIN
+  mark := Text.Encode("--" + boundary); parts.count := 0; start := -1; i := s.first;
+  WHILE ~last & (i < s.limit) DO
+    k := 0; WHILE (k < LEN(mark)) & (i + k < s.limit) & (d[i + k] = mark[k]) DO INC(k) END; same := k = LEN(mark);
+    IF same THEN
+      last := (i + k + 1 < s.limit) & (d[i + k] = 45) & (d[i + k + 1] = 45); ASSERT(last OR (d[i + k] = 13));
+      IF start >= 0 THEN parts.items[parts.count].first := start; parts.items[parts.count].limit := i - 2; INC(parts.count) END
+    END;
+    WHILE (i < s.limit) & (d[i] # 10) DO INC(i) END; INC(i);
+    IF same THEN start := i END
+  END;
+  ASSERT(last & (parts.count > 0))
+END Split;
+
+(* ---- Encoded words, RFC 2047 ---- *)
+
+(* The word at s[i] up to a blank, if it is an encoded one, added to the buffer. *)
+PROCEDURE Word(s: STRING; VAR i: INTEGER): BOOLEAN;
+VAR limit, k, marks: INTEGER; mark: ARRAY 5 OF INTEGER; charset, kind: STRING; d, plain: BYTES; span: Span; before, c: INTEGER; ok: BOOLEAN; kept: BYTES;
+BEGIN
+  limit := i;
+  WHILE (limit < LEN(s)) & (s[limit] # " ") & (s[limit] # "\t") & (s[limit] # ")") DO IF (s[limit] = "?") & (marks < 5) THEN mark[marks] := limit; INC(marks) END; INC(limit) END;
+  ok := (limit - i >= 8) & (s[i] = "=") & (s[i + 1] = "?") & (marks = 4) & (s[limit - 1] = "=") & (mark[3] = limit - 2);
+  IF ok THEN
+    ASSERT(limit - i <= 75);
+    charset := Text.LowerASCII(Part(s, i + 2, mark[1])); kind := Text.LowerASCII(Part(s, mark[1] + 1, mark[2])); d := Text.Encode(Part(s, mark[2] + 1, mark[3]));
+    kept := Taken(); before := used;
+    IF kind = "b" THEN Whole(d, span); plain := Base64(d, span)
+    ELSE
+      ASSERT(kind = "q"); Clear; k := 0;
+      WHILE k < LEN(d) DO
+        IF d[k] = 95 THEN Put(32) ELSIF d[k] = 61 THEN Put(16 * Hex(d[k + 1]) + Hex(d[k + 2])); INC(k, 2) ELSE Put(d[k]) END; INC(k)
+      END;
+      plain := Taken()
+    END;
+    Clear; FOR k := 0 TO before - 1 DO Put(kept[k]) END;
+    IF charset = "iso-8859-1" THEN
+      FOR k := 0 TO LEN(plain) - 1 DO c := plain[k]; IF c < 128 THEN Put(c) ELSE Put(192 + c DIV 64); Put(128 + c MOD 64) END END
+    ELSE
+      (* Each word has whole characters. *)
+      ASSERT((charset = "utf-8") OR (charset = "us-ascii")); kind := AsText(plain); FOR k := 0 TO LEN(plain) - 1 DO Put(plain[k]) END
+    END;
+    i := limit
+  END
+RETURN ok
+END Word;
+
+(* Text with its encoded words read. Blanks between two of them do not count. *)
+PROCEDURE Decoded*(s: STRING): STRING;
+VAR i, k, start: INTEGER; coded, now: BOOLEAN; b: BYTES;
+BEGIN
+  Clear;
+  WHILE i < LEN(s) DO
+    start := i; WHILE (i < LEN(s)) & ((s[i] = " ") OR (s[i] = "\t")) DO INC(i) END; k := used;
+    b := Text.Encode(Part(s, start, i)); FOR start := 0 TO LEN(b) - 1 DO Put(b[start]) END;
+    start := used;
+    IF i < LEN(s) THEN
+      now := Word(s, i);
+      IF now THEN
+        IF coded THEN b := Taken(); FOR start := start TO used - 1 DO buffer[k] := b[start]; INC(k) END; used := k END
+      ELSE Put(ORD(s[i])); INC(i); WHILE (i < LEN(s)) & (s[i] # " ") & (s[i] # "\t") DO Put(ORD(s[i])); INC(i) END END;
+      coded := now
+    END
+  END
+RETURN AsText(Taken())
+END Decoded;
+
+(* ---- Addresses, RFC 5322, 3.4, without groups ---- *)
+
+PROCEDURE Addresses*(s: STRING; VAR list: Mailboxes);
+VAR i, depth: INTEGER; phrase, word, address: STRING; fresh: Mailboxes; quoted, angle: BOOLEAN;
+BEGIN
+  list := fresh;
+  WHILE i <= LEN(s) DO
+    IF (i = LEN(s)) OR (s[i] = ",") THEN
+      IF ~angle THEN address := Text.Trim(phrase); phrase := "" END;
+      ASSERT(Text.Contains(address, "@") & ~Text.Contains(address, " "));
+      list.items[list.count].address := address; IF ~quoted THEN phrase := Decoded(Text.Trim(phrase)) END; list.items[list.count].name := phrase;
+      INC(list.count); phrase := ""; address := ""; quoted := FALSE; angle := FALSE; INC(i)
+    ELSIF s[i] = "(" THEN
+      REPEAT IF s[i] = "(" THEN INC(depth) ELSIF s[i] = ")" THEN DEC(depth) ELSIF s[i] = "\\" THEN INC(i) END; INC(i) UNTIL depth = 0
+    ELSIF s[i] = "\"" THEN
+      ASSERT(Text.IsBlank(phrase)); quoted := TRUE; phrase := ""; INC(i);
+      WHILE s[i] # "\"" DO IF s[i] = "\\" THEN INC(i) END; phrase := phrase + STR(s[i]); INC(i) END; INC(i)
+    ELSIF s[i] = "<" THEN
+      angle := TRUE; INC(i); WHILE s[i] # ">" DO address := address + STR(s[i]); INC(i) END; INC(i)
+    ELSE
+      (* Behind a quoted name or an address only blanks may come. *)
+      ASSERT((s[i] = " ") OR ~quoted & ~angle);
+      IF ~quoted & ~angle THEN
+        ASSERT((s[i] # ";") & (s[i] # ":") & (s[i] # ")") & (s[i] # ">") & (s[i] # "[")); word := STR(s[i]); phrase := phrase + word
+      END;
+      INC(i)
+    END
+  END;
+  ASSERT(list.count > 0)
+END Addresses;
+
+(* ---- Parameters, RFC 2045, 5.1, and RFC 2231, 4 ---- *)
+
+(* The value before the first semicolon, in lower case. *)
+PROCEDURE Kind*(s: STRING): STRING;
+VAR i: INTEGER;
+BEGIN WHILE (i < LEN(s)) & (s[i] # ";") DO INC(i) END
+RETURN Text.LowerASCII(Text.Trim(Part(s, 0, i)))
+END Kind;
+
+PROCEDURE Parameter*(s, wanted: STRING; VAR value: STRING): BOOLEAN;
+VAR i, start, k, marks, pieces: INTEGER; name, v: STRING; found: BOOLEAN; d: BYTES;
+BEGIN
+  Clear;
+  WHILE (i < LEN(s)) & (s[i] # ";") DO INC(i) END;
+  WHILE ~found & (i < LEN(s)) DO
+    ASSERT(s[i] = ";"); INC(i); WHILE s[i] = " " DO INC(i) END;
+    start := i; WHILE s[i] # "=" DO ASSERT((s[i] # " ") & (s[i] # ";")); INC(i) END; name := Text.LowerASCII(Part(s, start, i)); INC(i); v := "";
+    IF s[i] = "\"" THEN
+      INC(i); WHILE s[i] # "\"" DO IF s[i] = "\\" THEN INC(i) END; v := v + STR(s[i]); INC(i) END; INC(i)
+    ELSE
+      WHILE (i < LEN(s)) & (s[i] # ";") & (s[i] # " ") DO
+        ASSERT(~Text.Contains("()<>@,:\\\"/[]?=", STR(s[i]))); v := v + STR(s[i]); INC(i)
+      END
+    END;
+    WHILE (i < LEN(s)) & (s[i] = " ") DO INC(i) END;
+    IF name = wanted THEN value := v; found := TRUE
+    ELSIF (name = wanted + "*") OR (name = wanted + "*" + Text.FromInt(pieces) + "*") THEN
+      (* In one or in numbered pieces. The character set and the language stand only at the start. *)
+      d := Text.Encode(v); k := 0; INC(pieces);
+      WHILE k < LEN(d) DO
+        IF marks < 2 THEN IF d[k] = 39 THEN INC(marks) END
+        ELSIF d[k] = 37 THEN Put(16 * Hex(d[k + 1]) + Hex(d[k + 2])); INC(k, 2)
+        ELSE ASSERT((d[k] > 32) & (d[k] < 127) & (d[k] # 42) & (d[k] # 39)); Put(d[k]) END;
+        INC(k)
+      END;
+      ASSERT(marks = 2)
+    END
+  END;
+  IF pieces > 0 THEN value := AsText(Taken()); found := TRUE END
+RETURN found
+END Parameter;
+END Reader.

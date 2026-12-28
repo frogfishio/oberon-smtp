@@ -1,0 +1,108 @@
+MODULE Time;
+(* FOR TESTS ONLY. In place of the module of the standard library, with a clock that the test can take over. It then stands still
+   but for what waiting takes: whoever waits is at once at the end of his time, or where the server goes on, if that is earlier.
+   So nothing here depends on how fast the computer is. *)
+IMPORT Host;
+
+CONST
+  Max = 9223372036854775807; MaxWaitMillis* = 2147483647;
+  Glance = 100000;   (* what one look at the connection takes, so that a client that only looks also comes to its end *)
+
+TYPE
+  Duration* = RECORD ns: INTEGER END;
+  Instant* = RECORD ns: INTEGER END;
+  Timestamp* = RECORD ns: INTEGER END;
+  Clock* = RECORD unused: INTEGER END;
+
+VAR taken, resting: BOOLEAN; tick, wake: INTEGER;
+
+(* ---- For the test ---- *)
+
+(* From now on the clock belongs to the test, or to the system again. *)
+PROCEDURE Take*(yes: BOOLEAN);
+BEGIN taken := yes; resting := FALSE; tick := 1000000000
+END Take;
+
+(* The client can do nothing now. Its next wait ends at this instant at the latest, or at its own end if there is none. *)
+PROCEDURE Rest*(ends: BOOLEAN; at: Instant);
+BEGIN resting := TRUE; IF ends THEN wake := at.ns ELSE wake := Max END
+END Rest;
+
+PROCEDURE Look*;
+BEGIN INC(tick, Glance)
+END Look;
+
+(* ---- What the module of the standard library has ---- *)
+
+PROCEDURE Scale(value, unit: INTEGER; VAR d: Duration): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := (value >= 0) & (value <= Max DIV unit); IF ok THEN d.ns := value * unit END
+RETURN ok
+END Scale;
+
+PROCEDURE Milliseconds*(n: INTEGER; VAR d: Duration): BOOLEAN;
+RETURN Scale(n, 1000000, d)
+END Milliseconds;
+
+PROCEDURE Seconds*(n: INTEGER; VAR d: Duration): BOOLEAN;
+RETURN Scale(n, 1000000000, d)
+END Seconds;
+
+PROCEDURE InNanoseconds*(d: Duration): INTEGER;
+RETURN d.ns
+END InNanoseconds;
+
+PROCEDURE InMilliseconds*(d: Duration): INTEGER;
+RETURN d.ns DIV 1000000
+END InMilliseconds;
+
+(* After Rest the wait is over before it begins. Others only ask how long they could wait. *)
+PROCEDURE WaitMillis*(d: Duration): INTEGER;
+VAR ms, end: INTEGER;
+BEGIN
+  IF taken & resting THEN
+    end := tick + d.ns; IF (wake > tick) & (wake < end) THEN end := wake END;
+    tick := end; resting := FALSE; ms := 0
+  ELSE
+    ms := d.ns DIV 1000000; IF d.ns MOD 1000000 # 0 THEN INC(ms) END; IF ms > MaxWaitMillis THEN ms := MaxWaitMillis END
+  END
+RETURN ms
+END WaitMillis;
+
+PROCEDURE UnixNanos*(stamp: Timestamp): INTEGER;
+RETURN stamp.ns
+END UnixNanos;
+
+PROCEDURE Deadline*(start: Instant; delay: Duration; VAR due: Instant): BOOLEAN;
+VAR ok: BOOLEAN;
+BEGIN ok := start.ns <= Max - delay.ns; IF ok THEN due.ns := start.ns + delay.ns END
+RETURN ok
+END Deadline;
+
+PROCEDURE Expired*(now, due: Instant): BOOLEAN;
+RETURN now.ns >= due.ns
+END Expired;
+
+PROCEDURE Remaining*(now, due: Instant; VAR d: Duration);
+BEGIN IF now.ns >= due.ns THEN d.ns := 0 ELSE d.ns := due.ns - now.ns END
+END Remaining;
+
+PROCEDURE System*(VAR clock: Clock);
+VAR fresh: Clock;
+BEGIN clock := fresh
+END System;
+
+PROCEDURE Now*(clock: Clock; VAR instant: Instant);
+BEGIN IF taken THEN instant.ns := tick + clock.unused ELSE instant.ns := Host.Monotonic() + clock.unused END
+END Now;
+
+PROCEDURE Wall*(clock: Clock; VAR stamp: Timestamp);
+BEGIN stamp.ns := Host.Wall() + clock.unused
+END Wall;
+
+PROCEDURE Since*(clock: Clock; start: Instant; VAR d: Duration): BOOLEAN;
+VAR now: Instant; ok: BOOLEAN;
+BEGIN Now(clock, now); ok := now.ns >= start.ns; IF ok THEN d.ns := now.ns - start.ns END
+RETURN ok
+END Since;
+END Time.

@@ -1,0 +1,39 @@
+schema = 2
+
+[resolution]
+workspace = "prefer-compatible"
+
+[[members]]
+path = "."
+adapter = "native"
+role = "publishable"
+
+[[members]]
+path = "tests/mail"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/protocol"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/client"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "tests/tls"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/send"
+adapter = "native"
+role = "tooling"
+
+[[members]]
+path = "examples/file"
+adapter = "native"
+role = "tooling"

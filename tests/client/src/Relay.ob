@@ -1,0 +1,69 @@
+(* What the tests share: a server that says the usual things, and a check of what it heard. *)
+MODULE Relay;
+IMPORT SMTP, Mail := SMTP.Mail, Peer, Text, Time;
+
+CONST Hello* = "EHLO [127.0.0.1]\r\n";
+
+VAR options*: SMTP.Options; start: Time.Instant; clock: Time.Clock;
+
+(* Hear a command and answer it. *)
+PROCEDURE Answer*(reply: STRING);
+BEGIN Peer.HearLine; Peer.Say(reply)
+END Answer;
+
+(* Take the connection up to the answer to EHLO. offers are more lines of it. *)
+PROCEDURE Greeting*(offers: STRING);
+BEGIN Peer.Accept; Peer.Say("220 relay ESMTP\r\n"); Answer("250-relay\r\n" + offers + "250 HELP\r\n")
+END Greeting;
+
+(* Take a message for this many receivers. *)
+PROCEDURE Take*(receivers: INTEGER; reply: STRING);
+VAR i: INTEGER;
+BEGIN Answer("250 ok\r\n"); FOR i := 1 TO receivers DO Answer("250 ok\r\n") END; Answer("354 go on\r\n"); Peer.HearMessage; Peer.Say(reply)
+END Take;
+
+PROCEDURE Heard*(text: STRING): BOOLEAN;
+RETURN Peer.Heard() = text
+END Heard;
+
+(* The dots are doubled here a second time, line by line. *)
+PROCEDURE HeardMessage*(m: Mail.Message): BOOLEAN;
+VAR data: BYTES; text, line, more, want: STRING; at: INTEGER;
+BEGIN
+  ASSERT(Mail.Format(m, data) = Mail.Ok); ASSERT(Text.Decode(data, text, at) = 0);
+  WHILE Text.Cut(text, "\r\n", line, more) DO IF Text.StartsWith(line, ".") THEN want := want + "." END; want := want + (line + "\r\n"); text := more END
+RETURN (LEN(text) = 0) & Heard(want + ".\r\n")
+END HeardMessage;
+
+(* What the server heard of one message for these receivers. *)
+PROCEDURE HeardAll*(m: Mail.Message): BOOLEAN;
+VAR i: INTEGER; same: BOOLEAN;
+BEGIN
+  same := Heard("MAIL FROM:<" + Mail.Sender(m) + ">\r\n");
+  FOR i := 0 TO Mail.RecipientCount(m) - 1 DO same := same & Heard("RCPT TO:<" + Mail.Recipient(m, i) + ">\r\n") END
+RETURN same & Heard("DATA\r\n") & HeardMessage(m)
+END HeardAll;
+
+PROCEDURE Write*(VAR m: Mail.Message; to: STRING);
+BEGIN ASSERT(Mail.Write(m, "app@example.org", to, "Tide", ".\nlow\n..\n") = Mail.Ok)
+END Write;
+
+(* Open a client to a server that is ready for a message. *)
+PROCEDURE Open*(VAR c: SMTP.Client);
+VAR r: SMTP.Report;
+BEGIN Greeting(""); Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", options, r), SMTP.Ok)); ASSERT(Heard(Hello))
+END Open;
+
+PROCEDURE Begin*;
+BEGIN Time.Now(clock, start)
+END Begin;
+
+PROCEDURE Took*(least, most: INTEGER);
+VAR took: Time.Duration;
+BEGIN ASSERT(Time.Since(clock, start, took)); ASSERT(Time.InMilliseconds(took) >= least); ASSERT(Time.InMilliseconds(took) < most)
+END Took;
+
+PROCEDURE Settings*;
+BEGIN SMTP.Defaults(options); ASSERT((options.port = 25) & (options.timeoutMillis = 60000) & (options.answerMillis = 600000) & (options.leastRate = 1024) & (options.longestMillis = SMTP.Unlimited) & (options.protection = SMTP.Automatic) & ~options.allowUnencryptedPassword); options.port := Peer.port; options.timeoutMillis := 5000; options.nameServers := Peer.NameServer()
+END Settings;
+END Relay.

@@ -1,0 +1,26 @@
+MODULE Main;
+(* Write a message with a page and a file to tide.eml, which most mail programs can open. *)
+IMPORT Mail := SMTP.Mail, IO, IO.Console, IO.Files;
+
+VAR status: INTEGER;   (* the first failure *)
+
+PROCEDURE Check(result: INTEGER);
+BEGIN IF status = Mail.Ok THEN status := result END
+END Check;
+
+PROCEDURE main(): INTEGER;
+VAR m: Mail.Message; data: BYTES; report: Files.Report;
+BEGIN
+  Check(Mail.Start(m, "harbour@example.org", "Harbour Office"));
+  Check(Mail.To(m, "ann@example.org", "Ann Müller"));
+  Check(Mail.Subject(m, "Low tide at 14:10 ☂"));
+  Check(Mail.Text(m, "Low tide is at 14:10.\nThe table is attached.\n"));
+  Check(Mail.HTML(m, "<p>Low tide is at <b>14:10</b>. The table is attached.</p>\n"));
+  Check(Mail.Attach(m, "tide.csv", "text/csv", BYTES("time,metres\n14:10,0.4\n"::bytes)));
+  Check(Mail.Format(m, data));
+  IF status # Mail.Ok THEN ASSERT(Console.PrintLine(Mail.Describe(status)) = IO.Ok)
+  ELSIF Files.Replace("tide.eml", data, report) # IO.Ok THEN ASSERT(Console.PrintLine("tide.eml cannot be written") = IO.Ok); status := 1
+  ELSE ASSERT(Console.PrintLine("tide.eml is ready") = IO.Ok) END
+RETURN ORD(status # Mail.Ok)
+END main;
+END Main.

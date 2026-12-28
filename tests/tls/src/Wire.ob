@@ -1,0 +1,130 @@
+MODULE Wire;
+(* Sockets for the tests: whole transfers with a limit on every wait. *)
+IMPORT TCP := Net.TCP, IP := Net.IP, S := Net.Status, E := Host.Events, IO, B := Bytes, M := Bytes.Managed, Time;
+
+CONST Patience = 10000;
+
+VAR events: E.Handle;
+
+(* FALSE if nothing happened for ms milliseconds. *)
+PROCEDURE Ready(ms: INTEGER): BOOLEAN;
+VAR clock: Time.Clock; due, now: Time.Instant; delay, left: Time.Duration; code, key, flags: INTEGER;
+BEGIN
+  Time.Now(clock, now); ASSERT(Time.Milliseconds(ms, delay)); ASSERT(Time.Deadline(now, delay, due));
+  REPEAT
+    Time.Now(clock, now); Time.Remaining(now, due, left);
+    code := S.FromHost(E.Wait(events, Time.WaitMillis(left), key, flags))
+  UNTIL (code = IO.Ok) OR Time.Expired(now, due);
+  ASSERT((code = IO.Ok) OR (code = IO.WouldBlock))
+RETURN code = IO.Ok
+END Ready;
+
+PROCEDURE Sleep*(ms: INTEGER);
+BEGIN ASSERT(~Ready(ms))
+END Sleep;
+
+PROCEDURE Await(VAR stream: TCP.Stream; interest: INTEGER);
+BEGIN
+  ASSERT(TCP.Watch(events, stream, interest, 1) = IO.Ok);
+  ASSERT(Ready(Patience)); ASSERT(TCP.Unwatch(events, stream) = IO.Ok)
+END Await;
+
+(* Wait for something to read while the other process is busy with itself. That can
+   take long on a loaded machine. If it is gone, the stream ends and this returns. *)
+PROCEDURE Idle*(VAR stream: TCP.Stream);
+BEGIN
+  ASSERT(TCP.Watch(events, stream, TCP.Readable, 1) = IO.Ok);
+  ASSERT(Ready(100000)); ASSERT(TCP.Unwatch(events, stream) = IO.Ok)
+END Idle;
+
+PROCEDURE Local*(port: INTEGER; VAR endpoint: IP.Endpoint);
+VAR address: IP.Address;
+BEGIN ASSERT(IP.Parse("127.0.0.1", address)); ASSERT(IP.MakeEndpoint(address, port, endpoint))
+END Local;
+
+PROCEDURE Listen*(VAR listener: TCP.Listener; VAR port: INTEGER);
+VAR endpoint: IP.Endpoint;
+BEGIN
+  Local(0, endpoint); ASSERT(TCP.Listen(listener, endpoint, 8) = IO.Ok);
+  ASSERT(TCP.Port(listener, port) = IO.Ok)
+END Listen;
+
+(* The same on the IPv6 loopback address. With port 0 the system picks one. *)
+PROCEDURE ListenSix*(VAR listener: TCP.Listener; VAR port: INTEGER);
+VAR address: IP.Address; endpoint: IP.Endpoint;
+BEGIN
+  ASSERT(IP.Parse("::1", address)); ASSERT(IP.MakeEndpoint(address, port, endpoint)); ASSERT(TCP.Listen(listener, endpoint, 8) = IO.Ok);
+  ASSERT(TCP.Port(listener, port) = IO.Ok)
+END ListenSix;
+
+(* How many connections nobody has taken. They are closed. *)
+PROCEDURE Untaken*(VAR listener: TCP.Listener): INTEGER;
+VAR stream: TCP.Stream; n: INTEGER;
+BEGIN WHILE TCP.Accept(listener, stream) = IO.Ok DO INC(n); ASSERT(TCP.Close(stream) = IO.Ok) END
+RETURN n
+END Untaken;
+
+PROCEDURE Accept*(VAR listener: TCP.Listener; VAR stream: TCP.Stream);
+VAR code: INTEGER;
+BEGIN
+  code := TCP.Accept(listener, stream);
+  WHILE code = IO.WouldBlock DO
+    ASSERT(TCP.WatchListener(events, listener, 2) = IO.Ok);
+    ASSERT(Ready(Patience)); ASSERT(TCP.UnwatchListener(events, listener) = IO.Ok);
+    code := TCP.Accept(listener, stream)
+  END;
+  ASSERT(code = IO.Ok); ASSERT(TCP.SetNoDelay(stream, TRUE) = IO.Ok)
+END Accept;
+
+PROCEDURE Connect*(VAR stream: TCP.Stream; port: INTEGER);
+VAR endpoint: IP.Endpoint; code: INTEGER;
+BEGIN
+  Local(port, endpoint); code := TCP.Connect(stream, endpoint);
+  WHILE code = IO.WouldBlock DO Await(stream, TCP.Writable); code := TCP.Finish(stream) END;
+  ASSERT(code = IO.Ok); ASSERT(TCP.SetNoDelay(stream, TRUE) = IO.Ok)
+END Connect;
+
+(* The next bytes, at most count. Empty at the end of the stream. *)
+PROCEDURE Some*(VAR stream: TCP.Stream; count: INTEGER): BYTES;
+VAR block: ARRAY 16384 OF BYTE; code, n, room: INTEGER; data: BYTES;
+BEGIN
+  room := count; IF room > LEN(block) THEN room := LEN(block) END;
+  REPEAT
+    code := TCP.ReadSome(stream, block, 0, room, n);
+    IF code = IO.WouldBlock THEN Await(stream, TCP.Readable) END
+  UNTIL code # IO.WouldBlock;
+  ASSERT(M.Freeze(block, n, data) = M.Ok)
+RETURN data
+END Some;
+
+(* Exactly count bytes, or fewer if the stream ends first. *)
+PROCEDURE Read*(VAR stream: TCP.Stream; count: INTEGER): BYTES;
+VAR data, piece: BYTES;
+BEGIN
+  IF count > 0 THEN
+    REPEAT piece := Some(stream, count - LEN(data)); data := data + piece
+    UNTIL (LEN(data) = count) OR (LEN(piece) = 0)
+  END
+RETURN data
+END Read;
+
+(* FALSE if the other side is gone. *)
+PROCEDURE Write*(VAR stream: TCP.Stream; data: BYTES): BOOLEAN;
+VAR block: ARRAY 16384 OF BYTE; part: B.Range; code, n: INTEGER;
+BEGIN
+  code := IO.Ok;
+  WHILE (code = IO.Ok) & (part.start < LEN(data)) DO
+    part.count := LEN(data) - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(data, part, block, 0));
+    code := TCP.WriteSome(stream, block, 0, part.count, n); INC(part.start, n);
+    IF code = IO.WouldBlock THEN Await(stream, TCP.Writable); code := IO.Ok END
+  END
+RETURN code = IO.Ok
+END Write;
+
+PROCEDURE Shut;
+BEGIN ASSERT(S.FromHost(E.Close(events)) = IO.Ok)
+END Shut;
+
+BEGIN ASSERT(S.FromHost(E.Create(events)) = IO.Ok); DEFER Shut
+END Wire.

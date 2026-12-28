@@ -1,0 +1,149 @@
+MODULE Main;
+(* SMTP through real TLS, against `openssl s_server` on this computer with a small mail server behind it: relay.sh. For STARTTLS a second
+   process, this program started again, speaks the lines before the change and then only carries bytes. *)
+IMPORT SMTP, Mail := SMTP.Mail, Certificates := TLS.Certificates, Stream := TLS.Stream, E := Host.Events, Wire, P := Process.Children, Process, TCP := Net.TCP, IP := Net.IP, IO, IO.Console, IO.Files, Text;
+
+VAR openssl, scripts: STRING; options: SMTP.Options; relay, front: P.Child; report: SMTP.Report; message: Mail.Message;
+
+PROCEDURE Load(path: STRING): STRING;
+VAR data: BYTES; text: STRING; at: INTEGER; r: Files.Report;
+BEGIN ASSERT(Files.ReadAll(path, 10000000, data, r) = IO.Ok); ASSERT(Text.Decode(data, text, at) = 0)
+RETURN text
+END Load;
+
+(* The shell runs command, in which "$0" is name. *)
+PROCEDURE Do(command, name: STRING);
+VAR child: P.Child; args: ARRAY 3 OF STRING; outcome: P.Outcome;
+BEGIN args[0] := "-c"; args[1] := command; args[2] := name; ASSERT(P.Start(child, "/bin/sh", args, 3) = P.Ok); ASSERT(P.Wait(child, 60000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome))
+END Do;
+
+PROCEDURE FreePort(): INTEGER;
+VAR listener: TCP.Listener; port: INTEGER;
+BEGIN Wire.Listen(listener, port); ASSERT(TCP.CloseListener(listener) = IO.Ok)
+RETURN port
+END FreePort;
+
+(* The mail server behind TLS. greets says that it speaks first, as on port 465. *)
+PROCEDURE Relay(greets: STRING): INTEGER;
+VAR args: ARRAY 5 OF STRING; port: INTEGER;
+BEGIN
+  port := FreePort(); args[0] := scripts + "/relay.sh"; args[1] := openssl; args[2] := Text.FromInt(port); args[3] := greets; args[4] := "heard.txt";
+  ASSERT(P.Start(relay, "/bin/sh", args, 5) = P.Ok)
+RETURN port
+END Relay;
+
+PROCEDURE Gone(VAR child: P.Child);
+VAR outcome: P.Outcome;
+BEGIN ASSERT(P.Wait(child, 20000, outcome) = P.Ok)
+END Gone;
+
+(* ---- The second process ---- *)
+
+PROCEDURE Carry(VAR from, to: TCP.Stream; VAR block: ARRAY OF BYTE; VAR at, have: INTEGER; VAR open: BOOLEAN);
+VAR n, code: INTEGER;
+BEGIN
+  IF open & (at = have) THEN at := 0; have := 0; code := TCP.ReadSome(from, block, 0, LEN(block), have); IF (code # IO.Ok) & (code # IO.WouldBlock) THEN open := FALSE; code := TCP.ShutdownWrite(to) END END;
+  IF at < have THEN code := TCP.WriteSome(to, block, at, have - at, n); INC(at, n); IF (code # IO.Ok) & (code # IO.WouldBlock) THEN at := have; open := FALSE END END
+END Carry;
+
+(* Connect to this port, once somebody listens there. *)
+PROCEDURE Reach(port: INTEGER; VAR far: TCP.Stream);
+VAR end: IP.Endpoint; code: INTEGER;
+BEGIN
+  REPEAT Wire.Local(port, end); code := TCP.Connect(far, end); IF code = IO.WouldBlock THEN Wire.Sleep(20); code := TCP.Finish(far) END; IF code # IO.Ok THEN code := TCP.Close(far); code := IO.Closed; Wire.Sleep(50) END UNTIL code = IO.Ok
+END Reach;
+
+(* Speak plain SMTP up to STARTTLS, keep what was heard in plain.txt, then connect to the port of the relay. *)
+PROCEDURE Front(own, port: INTEGER; offer, consent: STRING);
+VAR listener: TCP.Listener; near, far: TCP.Stream; end: IP.Endpoint; code, a, b, c, d: INTEGER; one, two: BOOLEAN; up, down: ARRAY 20000 OF BYTE; heard, more: BYTES; r: Files.Report;
+  PROCEDURE Line;
+  BEGIN REPEAT more := Wire.Read(near, 1); heard := heard + more UNTIL (LEN(more) = 0) OR (more[0] = 10)
+  END Line;
+BEGIN
+  Wire.Local(own, end); ASSERT(TCP.Listen(listener, end, 4) = IO.Ok); Wire.Accept(listener, near); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(Wire.Write(near, Text.Encode("220 front\r\n"))); Line; ASSERT(Wire.Write(near, Text.Encode(offer))); Line; ASSERT(Files.Replace("plain.txt", heard, r) = IO.Ok);
+  IF LEN(more) > 0 THEN
+    ASSERT(Wire.Write(near, Text.Encode(consent)));
+    Reach(port, far); one := TRUE; two := TRUE;
+    WHILE one OR two DO Carry(near, far, up, a, b, one); Carry(far, near, down, c, d, two); IF (a = b) & (c = d) THEN Wire.Sleep(1) END END;
+    code := TCP.Close(far)
+  END;
+  code := TCP.Close(near)
+END Front;
+
+PROCEDURE Before(port: INTEGER; offer, consent: STRING): INTEGER;
+VAR args: ARRAY 5 OF STRING; own: INTEGER; name: STRING;
+BEGIN
+  own := FreePort(); ASSERT(Process.ProgramName(name) = Process.Ok); args[0] := "front"; args[1] := Text.FromInt(own); args[2] := Text.FromInt(port); args[3] := offer; args[4] := consent;
+  ASSERT(P.Start(front, name, args, 5) = P.Ok)
+RETURN own
+END Before;
+
+(* ---- The tests ---- *)
+
+(* Send, once the servers have started. *)
+PROCEDURE Send(host: STRING): INTEGER;
+VAR status, tries: INTEGER;
+BEGIN
+  REPEAT status := SMTP.SendWith(host, message, options, report); IF status = SMTP.NoConnection THEN Wire.Sleep(50) END; INC(tries) UNTIL (status # SMTP.NoConnection) OR (tries = 200);
+  ASSERT(status = report.status)
+RETURN status
+END Send;
+
+PROCEDURE Say(text: STRING); BEGIN ASSERT(Console.PrintLine(text) = IO.Ok) END Say;
+
+PROCEDURE Check;
+VAR heard: STRING;
+BEGIN
+  heard := Load("heard.txt"); ASSERT(Text.StartsWith(heard, "EHLO [127.0.0.1]\nAUTH PLAIN AGFubgB0aWRhbA==\nMAIL FROM:<app@example.org>\nRCPT TO:<ann@example.org>\nDATA\n"));
+  ASSERT(Text.Contains(heard, "the last line of it") & Text.EndsWith(heard, "\n.\nQUIT\n"))
+END Check;
+
+(* A stream that the caller has protected and already read from. The line that he wanted and the greeting of the mail server came in one
+   piece, so the greeting lies in the stream before the client begins, and the network has nothing more to tell. *)
+PROCEDURE Own(roots: Certificates.List);
+VAR tcp: TCP.Stream; stream: Stream.Stream; o: Stream.Options; events: E.Handle; c: SMTP.Client; code, n: INTEGER; block: ARRAY 1 OF BYTE;
+BEGIN
+  Reach(Relay("tunnel"), tcp); ASSERT(Stream.Plain(stream, tcp) = IO.Ok); Stream.Defaults(o); o.roots := roots;
+  code := Stream.Secure(stream, "127.0.0.1", o, 0); ASSERT(code = IO.Ok);
+  REPEAT code := Stream.Finish(stream); IF code = IO.WouldBlock THEN Wire.Sleep(1) END UNTIL code # IO.WouldBlock; ASSERT(code = IO.Ok);
+  REPEAT code := Stream.ReadSome(stream, block, 0, 1, n); IF code = IO.WouldBlock THEN Wire.Sleep(1) ELSE ASSERT(code = IO.Ok) END UNTIL (n = 1) & (block[0] = 10);
+  ASSERT(E.Create(events) = 0); ASSERT(Stream.Watch(events, stream, Stream.Readable, 1) = Stream.DataWaiting); ASSERT(Stream.Unwatch(events, stream) = IO.Ok); ASSERT(E.Close(events) = 0);
+  options.helloName := "[127.0.0.1]"; code := SMTP.OpenOver(c, stream, "127.0.0.1", options, report);
+  IF code # SMTP.Ok THEN Say("  OpenOver ended with: " + SMTP.Describe(code)) END; ASSERT(code = SMTP.Ok); (* the greeting was here already *)
+  ASSERT(SMTP.Deliver(c, message, report) = SMTP.Ok); SMTP.Close(c); Gone(relay); options.helloName := ""
+END Own;
+
+PROCEDURE Tests;
+VAR long: STRING; port: INTEGER; at: INTEGER; roots: Certificates.List; none: Certificates.List; bad: INTEGER;
+BEGIN
+  Do("exec \"$0\" req -x509 -newkey ed25519 -nodes -keyout key.pem -out cert.pem -days 30 -subj /CN=Relay -addext subjectAltName=IP:127.0.0.1 -addext keyUsage=critical,digitalSignature,keyCertSign >said.txt 2>&1", openssl);
+  ASSERT(Certificates.LoadFile("cert.pem", roots, at) = Certificates.Ok);
+  ASSERT(Text.Repeat("0123456789 and so on until the line is full\n", 5000, long)); ASSERT(Mail.Write(message, "app@example.org", "ann@example.org", "Low tide", long + "the last line of it\n") = Mail.Ok);
+  SMTP.Defaults(options); options.timeoutMillis := 30000; options.user := "ann"; options.password := "tidal"; options.roots := roots;
+
+  Say("from the start"); options.protection := SMTP.FromStart; options.port := Relay("yes"); ASSERT(Send("127.0.0.1") = SMTP.Ok); Gone(relay); Check;
+  Say("starttls"); options.protection := SMTP.StartTLS; options.port := Before(Relay("no"), "250-front\r\n250-AUTH PLAIN\r\n250 STARTTLS\r\n", "220 go\r\n"); ASSERT(Send("127.0.0.1") = SMTP.Ok); Gone(front); Gone(relay); Check;
+  ASSERT(Load("plain.txt") = "EHLO [127.0.0.1]\r\nSTARTTLS\r\n");
+
+  Say("a stream of the caller's own"); Own(roots); Check;
+
+  Say("not trusted"); options.roots := none; options.port := Before(Relay("no"), "250-front\r\n250 STARTTLS\r\n", "220 go\r\n"); ASSERT(Send("127.0.0.1") = SMTP.NotSecure); Gone(front); Gone(relay); Say("  " + report.reason); ASSERT(LEN(report.reason) > 10); ASSERT(Load("heard.txt") = "");
+  Say("another name"); options.roots := roots; options.protection := SMTP.FromStart; options.port := Relay("yes"); ASSERT(Send("localhost") = SMTP.NotSecure); Gone(relay); Say("  " + report.reason); ASSERT(Text.Contains(report.reason, "localhost")); ASSERT(Load("heard.txt") = "")
+END Tests;
+
+PROCEDURE Number(argument: INTEGER): INTEGER;
+VAR text: STRING; n, at: INTEGER;
+BEGIN ASSERT(Process.Argument(argument, text) = Process.Ok); ASSERT(Text.ParseInt(text, n, at) = 0)
+RETURN n
+END Number;
+
+PROCEDURE main(): INTEGER;
+VAR first, offer, consent: STRING;
+BEGIN
+  ASSERT(Process.Argument(0, first) = Process.Ok);
+  IF first = "front" THEN ASSERT((Process.Argument(3, offer) = Process.Ok) & (Process.Argument(4, consent) = Process.Ok)); Front(Number(1), Number(2), offer, consent)
+  ELSE openssl := first; ASSERT(Process.Argument(1, scripts) = Process.Ok); Tests END
+RETURN 0
+END main;
+END Main.

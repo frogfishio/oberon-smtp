@@ -1,0 +1,131 @@
+(* The usual ways through the client. *)
+MODULE Calls;
+IMPORT SMTP, Stream := TLS.Stream, Certificates := TLS.Certificates, Mail := SMTP.Mail, R := Relay, Peer, Wire, TCP := Net.TCP, Text;
+
+VAR m: Mail.Message; r: SMTP.Report; c: SMTP.Client;
+
+PROCEDURE Whole(size: INTEGER);
+BEGIN
+  Peer.Scene("Calls.Whole");
+  R.Write(m, "ann@example.org"); ASSERT(Mail.CC(m, "bob@example.org", "") = 0); ASSERT(Mail.BCC(m, "eve@example.org", "") = 0);
+  Peer.Accept; Peer.Pieces(size); Peer.Say("220-relay\r\n220 ESMTP\r\n"); R.Answer("250-relay\r\n250-PIPELINING\r\n250 HELP\r\n"); R.Take(3, "250 queued as 17\r\n"); R.Answer("221 bye\r\n"); Peer.HearAll; Peer.Go;
+  ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", m, R.options, r), SMTP.Ok)); ASSERT((r.status = SMTP.Ok) & (r.count = 3) & (r.accepted = 3) & (r.code = 250) & (r.answer = "queued as 17") & (r.recipients[2].address = "eve@example.org"));
+  ASSERT(R.Heard(R.Hello)); ASSERT(R.HeardAll(m)); ASSERT(R.Heard("QUIT\r\n")); ASSERT(R.Heard(""))
+END Whole;
+
+PROCEDURE Several;
+VAR copy: SMTP.Client; big: BYTES; long: STRING;
+BEGIN
+  R.Open(c); copy := c; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", R.options, r), SMTP.InvalidState)); R.Write(m, "ann@example.org");
+  R.Take(1, "250 ok\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Ok)); ASSERT(R.HeardAll(m));
+  (* Refused at each place, and the connection goes on. *)
+  R.Answer("550 no\r\n"); R.Answer("250 ok\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Refused)); ASSERT((r.code = 550) & (r.answer = "no") & (r.accepted = 0)); ASSERT(R.Heard("MAIL FROM:<app@example.org>\r\n")); ASSERT(R.Heard("RSET\r\n"));
+  R.Answer("250 ok\r\n"); R.Answer("450 no\r\n"); R.Answer("250 ok\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(copy, m, r), SMTP.TryLater)); ASSERT(R.Heard("MAIL FROM:<app@example.org>\r\n") & R.Heard("RCPT TO:<ann@example.org>\r\n") & R.Heard("RSET\r\n"));
+  R.Take(1, "554 spam\r\n"); R.Answer("250 ok\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Refused)); ASSERT((r.answer = "spam") & (r.recipients[0].status = SMTP.Refused)); ASSERT(R.HeardAll(m)); ASSERT(R.Heard("RSET\r\n"));
+  (* One of two. *)
+  ASSERT(Mail.CC(m, "bob@example.org", "") = 0); R.Answer("250 ok\r\n"); R.Answer("550 unknown\r\n"); R.Answer("250 ok\r\n"); R.Answer("354 go on\r\n"); Peer.HearMessage; Peer.Say("250 ok\r\n"); Peer.Go;
+  ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.SomeRefused)); ASSERT((r.accepted = 1) & (r.recipients[0].status = SMTP.Refused) & (r.recipients[0].answer = "unknown") & (r.recipients[1].status = SMTP.Ok)); ASSERT(R.HeardAll(m));
+  (* What can be known before asks nothing. *)
+  ASSERT(Mail.Start(m, "app@example.org", "") = 0); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Missing)); ASSERT(r.count = 0);
+  R.Write(m, "ann@example.org"); R.Take(1, "250 ok\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Ok)); ASSERT(R.HeardAll(m)); R.Answer("221 bye\r\n"); Peer.Go;
+  SMTP.Close(c); ASSERT(R.Heard("QUIT\r\n")); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Closed)); ASSERT(Peer.Is(SMTP.Deliver(copy, m, r), SMTP.Closed)); ASSERT((r.status = SMTP.Closed) & (r.count = 0)); SMTP.Close(copy); SMTP.Close(c);
+  (* A server with a limit, and one that has none. *)
+  R.Greeting("250-SIZE 100\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", R.options, r), SMTP.Ok)); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.TooLarge)); R.Answer("221 bye\r\n"); Peer.Go; SMTP.Close(c); ASSERT(R.Heard(R.Hello)); ASSERT(R.Heard("QUIT\r\n"));
+  R.Open(c); ASSERT(Text.Repeat(".0123456789\r\n", 150000, long)); ASSERT(Mail.Text(m, long) = 0); R.Answer("250 ok\r\n"); R.Answer("250 ok\r\n"); R.Answer("354 ok\r\n"); ASSERT(Mail.Format(m, big) = 0); Peer.Hear(LEN(big) + 150000 + 3); Peer.Say("250 ok\r\n"); Peer.Go;
+  ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Ok)); SMTP.Close(c)
+END Several;
+
+PROCEDURE Login;
+VAR o: SMTP.Options;
+  PROCEDURE Clean;
+  VAR i: INTEGER;
+  BEGIN ASSERT(~Text.Contains(r.answer, "tidal") & ~Text.Contains(r.answer, "dGlkYWw")); FOR i := 0 TO 25 DO ASSERT(~Text.Contains(SMTP.Describe(i), "tidal")) END
+  END Clean;
+BEGIN
+  o := R.options; o.user := "ann"; o.password := "tidal";
+  R.Greeting("250-AUTH PLAIN LOGIN\r\n"); R.Answer("235 ok\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.Ok)); ASSERT(R.Heard(R.Hello)); ASSERT(R.Heard("AUTH PLAIN AGFubgB0aWRhbA==\r\n")); Peer.Hang; Peer.Go; SMTP.Close(c);
+  R.Greeting("250-AUTH LOGIN\r\n"); R.Answer("334 VXNlcm5hbWU6\r\n"); R.Answer("334 UGFzc3dvcmQ6\r\n"); R.Answer("535 no tide\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.Denied)); ASSERT((r.code = 535) & (r.answer = "no tide") & (r.status = SMTP.Denied)); Clean;
+  ASSERT(R.Heard(R.Hello)); ASSERT(R.Heard("AUTH LOGIN\r\n")); ASSERT(R.Heard("YW5u\r\n")); ASSERT(R.Heard("dGlkYWw=\r\n")); ASSERT(R.Heard(""));
+  R.Greeting("250-AUTH PLAIN\r\n"); R.Answer("535 not tidal\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.Denied)); ASSERT((r.code = 535) & (r.answer = "")); Peer.Settle;
+  (* Nor later, in the answer to a message. *)
+  R.Write(m, "ann@example.org"); R.Greeting("250-AUTH PLAIN\r\n"); R.Answer("235 ok\r\n"); R.Take(1, "250 queued for dGlkYWw=\r\n"); Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.Ok));
+  ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Ok)); ASSERT((r.code = 250) & (r.answer = "")); Clean; Peer.Hang; Peer.Go; SMTP.Close(c); Peer.Settle;
+  R.Greeting(""); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.Unsupported)); ASSERT(R.Heard(R.Hello)); ASSERT(R.Heard(""));
+  ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Closed))
+END Login;
+
+(* Where a message and a password may go. What counts is the address that is connected to. 0.0.0.0 and :: reach this
+   computer, but are not loopback addresses, so they stand for another one here. *)
+PROCEDURE Rules;
+VAR o: SMTP.Options; stream: Stream.Stream; tcp: TCP.Stream; heard: BYTES; at: INTEGER;
+  PROCEDURE Held(list: STRING; port: INTEGER);
+  BEGIN Peer.Name(list); Peer.Go; o.port := port; ASSERT(Peer.Is(SMTP.Open(c, "relay.example", o, r), SMTP.NotEncrypted)); ASSERT(Peer.Untouched()); ASSERT((r.status = SMTP.NotEncrypted) & (r.code = 0))
+  END Held;
+  PROCEDURE Taken(list: STRING; hello: STRING; six: BOOLEAN);
+  BEGIN
+    Peer.Name(list); IF six THEN Peer.AcceptSix; o.port := Peer.portSix ELSE Peer.Accept; o.port := Peer.port END; Peer.Say("220 a\r\n"); R.Answer("250-a\r\n250 AUTH PLAIN\r\n"); IF LEN(o.user) > 0 THEN R.Answer("235 ok\r\n") END; Peer.Go;
+    ASSERT(Peer.Is(SMTP.Open(c, "relay.example", o, r), SMTP.Ok)); ASSERT(R.Heard(hello)); Peer.Hang; Peer.Go; SMTP.Close(c)
+  END Taken;
+  (* Another computer that offers no TLS, or does not make it, hears nothing but the greeting. *)
+  PROCEDURE Bare(offers: STRING);
+  BEGIN
+    Peer.Name("0.0.0.0"); o.port := Peer.port; Peer.Accept; Peer.Say("220 a\r\n"); R.Answer(offers); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "relay.example", o, r), SMTP.NotEncrypted)); ASSERT(R.Heard("EHLO app.example.org\r\n")); ASSERT(R.Heard(""))
+  END Bare;
+  PROCEDURE Asked(consent: STRING; want: INTEGER);
+  BEGIN
+    Peer.Name("0.0.0.0"); o.port := Peer.port; Peer.Accept; Peer.Say("220 a\r\n"); R.Answer("250-AUTH PLAIN\r\n250 STARTTLS\r\n"); R.Answer(consent); Peer.HearAll; Peer.Go;
+    ASSERT(Peer.Is(SMTP.Open(c, "relay.example", o, r), want)); ASSERT(R.Heard("EHLO app.example.org\r\n")); ASSERT(R.Heard("STARTTLS\r\n")); heard := Peer.HeardBytes()
+  END Asked;
+  PROCEDURE Unloaded(host: STRING; port: INTEGER);
+  BEGIN o.port := port; ASSERT(Peer.Is(SMTP.Open(c, host, o, r), SMTP.NotSecure)); ASSERT(Text.Contains(r.reason, "Your own authorities could not be loaded")); ASSERT(r.status = SMTP.NotSecure)
+  END Unloaded;
+  (* A TLS handshake, and nothing in the clear. *)
+  PROCEDURE Hello(): BOOLEAN;
+  RETURN (LEN(heard) > 100) & (heard[0] = 22) & (heard[1] = 3)
+  END Hello;
+  PROCEDURE Own(want: INTEGER; hello: STRING);
+  BEGIN Peer.Accept; IF hello # "" THEN Peer.Say("220 a\r\n"); R.Answer("250 AUTH PLAIN\r\n") END; Peer.HearAll; Peer.Go; Wire.Connect(tcp, Peer.port); ASSERT(Stream.Plain(stream, tcp) = 0); ASSERT(Peer.Is(SMTP.OpenOver(c, stream, "relay.example", o, r), want)); ASSERT(Stream.Close(stream) = Stream.NotConnected); IF hello # "" THEN ASSERT(R.Heard(hello)) END; ASSERT(R.Heard(""))
+  END Own;
+BEGIN
+  (* This computer needs no protection. *)
+  o := R.options; Taken("127.0.0.1", R.Hello, FALSE); Taken("::1", "EHLO [IPv6:::1]\r\n", TRUE); o.user := "ann"; o.password := "p"; Taken("127.0.0.1", R.Hello, FALSE);
+  (* Any other one does, and more so for a password. *)
+  o.helloName := "app.example.org"; Bare("250 AUTH PLAIN\r\n"); Bare("500 what?\r\n"); Asked("454 not now\r\n", SMTP.NotEncrypted); ASSERT(LEN(heard) = 0);
+  Asked("220 go\r\n250 STARTTLS\r\n", SMTP.Corrupt); ASSERT(LEN(heard) = 0);
+  o.timeoutMillis := 1000; R.Begin; Asked("220 go\r\n", SMTP.TimedOut); R.Took(900, 4000); ASSERT(Hello()); o.timeoutMillis := 5000;
+  o.protection := SMTP.StartTLS; Peer.Accept; Peer.Say("220 a\r\n"); R.Answer("250 AUTH PLAIN\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.NotEncrypted)); ASSERT(R.Heard("EHLO app.example.org\r\n")); ASSERT(R.Heard(""));
+  o.protection := SMTP.FromStart; Peer.Accept; Peer.Say("220 a\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "127.0.0.1", o, r), SMTP.NotSecure)); ASSERT(LEN(r.reason) > 10); heard := Peer.HeardBytes(); ASSERT(Hello());
+  (* Authorities of one's own that could not be loaded: nobody is trusted, whether the program looked or not. That is told before anybody is asked,
+     so also if there is no server, or if it is on this computer and would do without TLS. *)
+  at := Certificates.LoadFile("no-such-file.pem", o.roots, at);
+  FOR at := SMTP.Automatic TO SMTP.FromStart DO
+    o.protection := at; Unloaded("127.0.0.1", 1); Unloaded("127.0.0.1", Peer.port); Unloaded("relay.example", Peer.port); ASSERT(Peer.Untouched())
+  END;
+  Wire.Connect(tcp, Peer.port); Peer.Accept; Peer.Say("220 a\r\n"); Peer.HearAll; Peer.Go; ASSERT(Stream.Plain(stream, tcp) = 0); ASSERT(Peer.Is(SMTP.OpenOver(c, stream, "relay.example", o, r), SMTP.NotSecure));
+  ASSERT(Text.Contains(r.reason, "Your own authorities could not be loaded")); ASSERT(Stream.Close(stream) = Stream.NotConnected); ASSERT(R.Heard(""));
+  o.roots := R.options.roots; o.port := Peer.port;
+  (* Without any: only when told, and the password only when told twice. *)
+  o.protection := SMTP.Unprotected; Held("0.0.0.0 ::", Peer.port); Held("0.0.0.0 ::", Peer.portSix); o.helloName := ""; Taken("0.0.0.0 127.0.0.1", R.Hello, FALSE);
+  o.allowUnencryptedPassword := TRUE; o.helloName := "app.example.org"; Taken("0.0.0.0", "EHLO app.example.org\r\n", FALSE); o.user := ""; o.password := ""; o.allowUnencryptedPassword := FALSE; Taken("0.0.0.0", "EHLO app.example.org\r\n", FALSE);
+  (* To another computer nothing false is said about this one. It is not even greeted. *)
+  o.helloName := ""; Peer.Name("0.0.0.0"); Peer.Accept; Peer.Say("220 a\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Open(c, "relay.example", o, r), SMTP.NoHelloName)); ASSERT(R.Heard("") & Text.Contains(SMTP.Describe(r.status), "helloName"));
+  (* A stream of one's own. Nobody knows where it leads. *)
+  o := R.options; Own(SMTP.NoHelloName, ""); o.helloName := "[127.0.0.1]"; o.user := "ann"; o.password := "p"; Own(SMTP.NotEncrypted, R.Hello); o.protection := SMTP.Unprotected; Own(SMTP.NotEncrypted, ""); o.port := 0; Own(SMTP.InvalidRange, ""); o.port := 25;
+  o.allowUnencryptedPassword := TRUE; R.Greeting("250-AUTH PLAIN\r\n"); R.Answer("235 ok\r\n"); R.Take(1, "250 ok\r\n"); Peer.Go; Wire.Connect(tcp, Peer.port); ASSERT(Stream.Plain(stream, tcp) = 0); ASSERT(Peer.Is(SMTP.OpenOver(c, stream, "", o, r), SMTP.Ok)); R.Write(m, "ann@example.org"); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Ok)); Peer.Hang; Peer.Go; SMTP.Close(c)
+END Rules;
+
+PROCEDURE Settings;
+VAR o: SMTP.Options;
+  PROCEDURE Bad(host: STRING; want: INTEGER);
+  BEGIN ASSERT(Peer.Is(SMTP.Open(c, host, o, r), want)); ASSERT(r.status = want); ASSERT(Peer.Untouched()); o := R.options
+  END Bad;
+BEGIN
+  o := R.options; o.port := 0; Bad("127.0.0.1", SMTP.InvalidRange); o.protection := 4; Bad("127.0.0.1", SMTP.InvalidRange); o.port := 65536; Bad("127.0.0.1", SMTP.InvalidRange); o.timeoutMillis := 0; Bad("127.0.0.1", SMTP.InvalidRange); o.answerMillis := 0; Bad("127.0.0.1", SMTP.InvalidRange); o.leastRate := 0; Bad("127.0.0.1", SMTP.InvalidRange); o.leastRate := 1000000001; Bad("127.0.0.1", SMTP.InvalidRange); o.longestMillis := 0; Bad("127.0.0.1", SMTP.InvalidRange); o.nameServers := "nobody"; Bad("relay.example", SMTP.InvalidRange);
+  o.user := "ann"; Bad("127.0.0.1", SMTP.Syntax); o.password := "p"; Bad("127.0.0.1", SMTP.Syntax); o.helloName := "a\r\nb"; Bad("127.0.0.1", SMTP.Syntax); Bad("a b", SMTP.Syntax); o.port := 1; Bad("127.0.0.1", SMTP.NoConnection);
+  Peer.Name("!"); Peer.Go; Bad("relay.example", SMTP.NoHost)
+END Settings;
+
+PROCEDURE Run*;
+BEGIN Whole(0); Whole(1); Peer.Scene("Calls.Several"); Several; Peer.Scene("Calls.Login"); Login; Peer.Scene("Calls.Rules"); Rules; Peer.Scene("Calls.Settings"); Settings
+END Run;
+END Calls.

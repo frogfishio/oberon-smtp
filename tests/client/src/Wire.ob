@@ -1,0 +1,238 @@
+MODULE Wire;
+(* Sockets for the tests: whole transfers with a limit on every wait. *)
+IMPORT TCP := Net.TCP, IP := Net.IP, S := Net.Status, E := Host.Events, IO, IO.Console, IO.Files, Text, B := Bytes, M := Bytes.Managed, Time;
+
+CONST Patience = 60000;   (* for a busy machine: only a test that hangs waits so long *)
+
+VAR events: E.Handle; room: INTEGER;
+
+(* FALSE if nothing happened for ms milliseconds. *)
+PROCEDURE Ready(ms: INTEGER): BOOLEAN;
+VAR clock: Time.Clock; due, now: Time.Instant; delay, left: Time.Duration; code, key, flags: INTEGER;
+BEGIN
+  Time.Now(clock, now); ASSERT(Time.Milliseconds(ms, delay)); ASSERT(Time.Deadline(now, delay, due));
+  REPEAT
+    Time.Now(clock, now); Time.Remaining(now, due, left);
+    code := S.FromHost(E.Wait(events, Time.WaitMillis(left), key, flags))
+  UNTIL (code = IO.Ok) OR Time.Expired(now, due);
+  ASSERT((code = IO.Ok) OR (code = IO.WouldBlock))
+RETURN code = IO.Ok
+END Ready;
+
+PROCEDURE Sleep*(ms: INTEGER);
+BEGIN ASSERT(~Ready(ms))
+END Sleep;
+
+PROCEDURE Await(VAR stream: TCP.Stream; interest: INTEGER);
+BEGIN
+  ASSERT(TCP.Watch(events, stream, interest, 1) = IO.Ok);
+  ASSERT(Ready(Patience)); ASSERT(TCP.Unwatch(events, stream) = IO.Ok)
+END Await;
+
+(* Wait for something to read while the other process is busy with itself. That can
+   take long on a loaded machine. If it is gone, the stream ends and this returns. *)
+PROCEDURE Idle*(VAR stream: TCP.Stream);
+BEGIN
+  ASSERT(TCP.Watch(events, stream, TCP.Readable, 1) = IO.Ok);
+  REPEAT UNTIL Ready(100000);
+  ASSERT(TCP.Unwatch(events, stream) = IO.Ok)
+END Idle;
+
+PROCEDURE Local*(port: INTEGER; VAR endpoint: IP.Endpoint);
+VAR address: IP.Address;
+BEGIN ASSERT(IP.Parse("127.0.0.1", address)); ASSERT(IP.MakeEndpoint(address, port, endpoint))
+END Local;
+
+PROCEDURE Listen*(VAR listener: TCP.Listener; VAR port: INTEGER);
+VAR endpoint: IP.Endpoint;
+BEGIN
+  Local(0, endpoint); ASSERT(TCP.Listen(listener, endpoint, 8) = IO.Ok);
+  ASSERT(TCP.Port(listener, port) = IO.Ok)
+END Listen;
+
+(* The same on the IPv6 loopback address. With port 0 the system picks one. *)
+PROCEDURE ListenSix*(VAR listener: TCP.Listener; VAR port: INTEGER);
+VAR address: IP.Address; endpoint: IP.Endpoint;
+BEGIN
+  ASSERT(IP.Parse("::1", address)); ASSERT(IP.MakeEndpoint(address, port, endpoint)); ASSERT(TCP.Listen(listener, endpoint, 8) = IO.Ok);
+  ASSERT(TCP.Port(listener, port) = IO.Ok)
+END ListenSix;
+
+(* How many connections nobody has taken. They are closed. *)
+PROCEDURE Untaken*(VAR listener: TCP.Listener): INTEGER;
+VAR stream: TCP.Stream; n: INTEGER;
+BEGIN WHILE TCP.Accept(listener, stream) = IO.Ok DO INC(n); ASSERT(TCP.Close(stream) = IO.Ok) END
+RETURN n
+END Untaken;
+
+PROCEDURE Accept*(VAR listener: TCP.Listener; VAR stream: TCP.Stream);
+VAR code: INTEGER;
+BEGIN
+  code := TCP.Accept(listener, stream);
+  WHILE code = IO.WouldBlock DO
+    ASSERT(TCP.WatchListener(events, listener, 2) = IO.Ok);
+    ASSERT(Ready(Patience)); ASSERT(TCP.UnwatchListener(events, listener) = IO.Ok);
+    code := TCP.Accept(listener, stream)
+  END;
+  ASSERT(code = IO.Ok); ASSERT(TCP.SetNoDelay(stream, TRUE) = IO.Ok)
+END Accept;
+
+PROCEDURE Connect*(VAR stream: TCP.Stream; port: INTEGER);
+VAR endpoint: IP.Endpoint; code: INTEGER;
+BEGIN
+  Local(port, endpoint); code := TCP.Connect(stream, endpoint);
+  WHILE code = IO.WouldBlock DO Await(stream, TCP.Writable); code := TCP.Finish(stream) END;
+  ASSERT(code = IO.Ok); ASSERT(TCP.SetNoDelay(stream, TRUE) = IO.Ok)
+END Connect;
+
+(* The next bytes, at most count. Empty at the end of the stream. *)
+PROCEDURE Some*(VAR stream: TCP.Stream; count: INTEGER): BYTES;
+VAR block: ARRAY 16384 OF BYTE; code, n, room: INTEGER; data: BYTES;
+BEGIN
+  room := count; IF room > LEN(block) THEN room := LEN(block) END;
+  REPEAT
+    code := TCP.ReadSome(stream, block, 0, room, n);
+    IF code = IO.WouldBlock THEN Await(stream, TCP.Readable) END
+  UNTIL code # IO.WouldBlock;
+  ASSERT(M.Freeze(block, n, data) = M.Ok)
+RETURN data
+END Some;
+
+(* How many bytes are there to read now, up to a block. They are gone then. *)
+PROCEDURE Unread*(VAR stream: TCP.Stream): INTEGER;
+VAR block: ARRAY 16384 OF BYTE; n, ignored: INTEGER;
+BEGIN ignored := TCP.ReadSome(stream, block, 0, LEN(block), n)
+RETURN n
+END Unread;
+
+(* Whether the other side has gone. Only for a connection on which nothing is awaited, and only to find words for a failure that is
+   certain already: so the second that this may wait decides nothing. *)
+PROCEDURE Gone*(VAR stream: TCP.Stream): BOOLEAN;
+VAR block: ARRAY 1 OF BYTE; code, n: INTEGER;
+BEGIN
+  code := TCP.ReadSome(stream, block, 0, 1, n);
+  IF code = IO.WouldBlock THEN
+    ASSERT(TCP.Watch(events, stream, TCP.Readable, 1) = IO.Ok); IF Ready(1000) THEN code := TCP.ReadSome(stream, block, 0, 1, n) END; ASSERT(TCP.Unwatch(events, stream) = IO.Ok)
+  END
+RETURN (code # IO.Ok) & (code # IO.WouldBlock)
+END Gone;
+
+(* Exactly count bytes, or fewer if the stream ends first. *)
+PROCEDURE Read*(VAR stream: TCP.Stream; count: INTEGER): BYTES;
+VAR data, piece: BYTES;
+BEGIN
+  IF count > 0 THEN
+    REPEAT piece := Some(stream, count - LEN(data)); data := data + piece
+    UNTIL (LEN(data) = count) OR (LEN(piece) = 0)
+  END
+RETURN data
+END Read;
+
+(* FALSE if the other side is gone. *)
+PROCEDURE Write*(VAR stream: TCP.Stream; data: BYTES): BOOLEAN;
+VAR block: ARRAY 16384 OF BYTE; part: B.Range; code, n: INTEGER;
+BEGIN
+  code := IO.Ok;
+  WHILE (code = IO.Ok) & (part.start < LEN(data)) DO
+    part.count := LEN(data) - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(data, part, block, 0));
+    code := TCP.WriteSome(stream, block, 0, part.count, n); INC(part.start, n);
+    IF code = IO.WouldBlock THEN Await(stream, TCP.Writable); code := IO.Ok END
+  END
+RETURN code = IO.Ok
+END Write;
+
+PROCEDURE Say*(text: STRING);
+BEGIN ASSERT(Console.PrintLine(text) = IO.Ok)
+END Say;
+
+(* macOS gives all connections of the computer little memory together, so no test sends megabytes there that nobody reads. *)
+PROCEDURE IsMac(): BOOLEAN;
+VAR f: Files.File; is: BOOLEAN;
+BEGIN is := Files.OpenRead(f, "/System/Library/CoreServices/SystemVersion.plist") = IO.Ok; IF is THEN ASSERT(Files.Close(f) = IO.Ok) END
+RETURN is
+END IsMac;
+
+
+(* Write until the system takes no more, or most bytes have gone in. The number of bytes. The pieces are as large as those of
+   the client. *)
+PROCEDURE Push(VAR stream: TCP.Stream; most: INTEGER): INTEGER;
+VAR block: ARRAY 8192 OF BYTE; code, n, size, total: INTEGER;
+BEGIN
+  code := IO.Ok;
+  WHILE (code = IO.Ok) & (total < most) DO
+    size := most - total; IF size > LEN(block) THEN size := LEN(block) END;
+    code := TCP.WriteSome(stream, block, 0, size, n); INC(total, n)
+  END;
+  ASSERT((code = IO.Ok) OR (code = IO.WouldBlock))
+RETURN total
+END Push;
+
+(* How many bytes a new connection holds in one direction while nobody reads: write until nothing goes in any more, and still
+   does not after a while. Never more than most. *)
+PROCEDURE Held(most: INTEGER): INTEGER;
+VAR listener: TCP.Listener; from, to: TCP.Stream; port, there, n, quiet: INTEGER;
+BEGIN
+  Listen(listener, port); Connect(from, port); Accept(listener, to);
+  REPEAT
+    n := Push(from, most - there); INC(there, n);
+    IF n > 0 THEN quiet := 0 ELSE INC(quiet) END; Sleep(100)
+  UNTIL (quiet = 3) OR (there = most);
+  ASSERT((TCP.Close(from) = IO.Ok) & (TCP.Close(to) = IO.Ok)); ASSERT(TCP.CloseListener(listener) = IO.Ok)
+RETURN there
+END Held;
+
+(* The first thing the tests do: find the largest of three measurements. FALSE if this system holds so much that they would
+   have to send too much. That is told, and nothing else is tried. On macOS nothing is measured. *)
+PROCEDURE Fits*(): BOOLEAN;
+CONST Most = 5200000;
+VAR i, n: INTEGER;
+BEGIN
+  IF ~IsMac() THEN WHILE (i < 3) & (room < Most) DO n := Held(Most); IF n > room THEN room := n END; INC(i) END END;
+  IF room = Most THEN Say("NOT RUN: this system holds " + (Text.FromInt(room) + " bytes unread or more, and the tests would have to send too much.")) END
+RETURN room < Most
+END Fits;
+
+(* For what needs more than the system holds. FALSE on macOS, where nothing was measured. *)
+PROCEDURE IsKnown(place: STRING): BOOLEAN;
+BEGIN IF room = 0 THEN Say(place + ": LEFT OUT on macOS, neither passed nor failed. tests/full proves it with a stand-in and without megabytes.") END
+RETURN room > 0
+END IsKnown;
+
+(* So many bytes do not fit into a connection of which nobody reads: half more than was measured, and at least 2 MiB more,
+   because the next connection may hold more than the one before. Always whole blocks of 65536. *)
+PROCEDURE TooMany*(place: STRING; VAR size: INTEGER): BOOLEAN;
+VAR more: INTEGER; known: BOOLEAN;
+BEGIN
+  known := IsKnown(place);
+  IF known THEN
+    more := room DIV 2; IF more < 2097152 THEN more := 2097152 END;
+    size := (room + more + 65535) DIV 65536 * 65536;
+    Say(place + ": this system held " + (Text.FromInt(room) + (" bytes unread, sent are " + Text.FromInt(size))))
+  END
+RETURN known
+END TooMany;
+
+(* What a slow reader takes: ten times step bytes, each with a pause of 300 ms, and then rest without one. In 2 seconds it takes
+   half of what the system holds, because Linux wakes a writer when a third of its buffer is free again. The rest does not fit
+   into the system, so the writer is still busy when the pauses end. The sum is a multiple of 60. FALSE on macOS, where this is
+   left out. *)
+PROCEDURE Slowly*(place: STRING; VAR step, rest: INTEGER): BOOLEAN;
+VAR half: INTEGER; known: BOOLEAN;
+BEGIN
+  known := IsKnown(place);
+  IF known THEN
+    half := room DIV 2; IF half < 1200000 THEN half := 1200000 END;
+    step := 3 * half DIV 1200 * 60; rest := (room + 600000) DIV 60 * 60;
+    Say(place + ": this system held " + (Text.FromInt(room) + (" bytes unread, sent are " + Text.FromInt(10 * step + rest))))
+  END
+RETURN known
+END Slowly;
+
+
+PROCEDURE Shut;
+BEGIN ASSERT(S.FromHost(E.Close(events)) = IO.Ok)
+END Shut;
+
+BEGIN ASSERT(S.FromHost(E.Create(events)) = IO.Ok); DEFER Shut
+END Wire.

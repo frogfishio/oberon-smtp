@@ -1,0 +1,18 @@
+MODULE Net.TCP;
+IMPORT E := Host.Events, IO;
+
+CONST Readable* = 1; Writable* = 2; Both* = 3;
+
+PROCEDURE Watch*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+RETURN IO.Failed * ORD(refuses)
+END Watch;
+
+PROCEDURE Modify*(VAR events: E.Handle; VAR stream: Stream; interest, token: INTEGER): INTEGER;
+RETURN Ready(interest # Writable, interest # Readable)
+END Modify;
+
+(* @oberon/dns refers to it. *)
+PROCEDURE Unwatch*(VAR events: E.Handle; VAR stream: Stream): INTEGER;
+RETURN IO.Ok
+END Unwatch;
+END Net.TCP.

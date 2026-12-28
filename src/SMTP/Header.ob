@@ -1,0 +1,253 @@
+(* Internal: may change in any version. The header lines of a message: what may stand in them, encoded words after RFC 2047, and lines of at most 76
+   characters where that is possible. SMTP.Mail is made with it. *)
+MODULE SMTP.Header;
+IMPORT Text, B64 := Encoding.Base64, Bytes, M := Bytes.Managed;
+
+CONST
+  Ok* = 0; Syntax* = 1; Unsupported* = 2; TooLarge* = 3;
+  Width = 76;         (* RFC 2047 allows no longer line with an encoded word in it *)   (* LIMITS.md#fixed-by-the-standard *)
+  MaxWord* = 900;     (* A longer word cannot be broken, and no line may have more than 998 characters. *)   (* LIMITS.md#longest-word *)
+  Neat = 60;          (* A name up to this length stays as it is, if it can. *)   (* LIMITS.md#plain-names *)
+
+TYPE
+  (* A header that grows. *)
+  Line* = RECORD text: STRING; column: INTEGER END;
+
+(* ---- What may stand in a header ---- *)
+
+(* No line end, NUL or other control character, in the sense of Unicode: also not U+0085, U+2028 and U+2029. *)
+PROCEDURE IsSafe*(s: STRING): BOOLEAN;
+VAR i, c: INTEGER; safe: BOOLEAN;
+BEGIN
+  safe := TRUE;
+  FOR i := 0 TO LEN(s) - 1 DO c := ORD(s[i]); IF (c < 32) OR (c >= 127) & (c < 160) OR (c = 2028H) OR (c = 2029H) THEN safe := FALSE END END
+RETURN safe
+END IsSafe;
+
+PROCEDURE IsASCII*(s: STRING): BOOLEAN;
+VAR i: INTEGER;
+BEGIN WHILE (i < LEN(s)) & (ORD(s[i]) < 128) DO INC(i) END
+RETURN i = LEN(s)
+END IsASCII;
+
+(* The letters, digits and signs of atext in RFC 5322. *)
+PROCEDURE IsAtom(c: CHAR): BOOLEAN;
+RETURN (c >= "a") & (c <= "z") OR (c >= "A") & (c <= "Z") OR (c >= "0") & (c <= "9")
+    OR (c = "!") OR (c = "#") OR (c = "$") OR (c = "%") OR (c = "&") OR (c = "'") OR (c = "*") OR (c = "+") OR (c = "-") OR (c = "/")
+    OR (c = "=") OR (c = "?") OR (c = "^") OR (c = "_") OR (c = "`") OR (c = "{") OR (c = "|") OR (c = "}") OR (c = "~")
+END IsAtom;
+
+PROCEDURE IsDomain*(s: STRING; from: INTEGER): BOOLEAN;
+VAR i, size: INTEGER; good: BOOLEAN; c: CHAR;
+BEGIN
+  good := from < LEN(s); i := from;
+  WHILE good & (i < LEN(s)) DO
+    c := s[i];
+    IF c = "." THEN good := (size > 0) & (s[i - 1] # "-"); size := 0
+    ELSE INC(size); good := (size < 64) & IsAtom(c) & ((c = "-") & (size > 1) OR (c >= "0") & (c <= "9") OR (c >= "A") & (c <= "Z") OR (c >= "a") & (c <= "z")) END;   (* LIMITS.md#fixed-by-the-standard *)
+    INC(i)
+  END
+RETURN good & (size > 0) & (s[i - 1] # "-")
+END IsDomain;
+
+(* The place of the @ in an address, or LEN(s). *)
+PROCEDURE At(s: STRING): INTEGER;
+VAR i: INTEGER;
+BEGIN WHILE (i < LEN(s)) & (s[i] # "@") DO INC(i) END
+RETURN i
+END At;
+
+(* Ok for an address such as ann@example.org, which can go into a header and into a command as it is. Unsupported for
+   one that is allowed elsewhere: with characters outside ASCII, with quotes, or with a number in place of the domain. *)
+PROCEDURE CheckAddress*(s: STRING): INTEGER;
+VAR status, at, i: INTEGER; before: CHAR; good: BOOLEAN;
+BEGIN
+  at := At(s); status := Syntax;
+  IF ~IsSafe(s) THEN
+  ELSIF (at > 0) & (at + 1 < LEN(s)) & (~IsASCII(s) OR (s[0] = "\"") OR (s[at + 1] = "[")) THEN status := Unsupported
+  ELSIF (at > 64) OR (LEN(s) > 254) THEN status := TooLarge   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF (at > 0) & (at < LEN(s)) THEN
+    good := TRUE; before := ".";
+    FOR i := 0 TO at - 1 DO
+      IF s[i] = "." THEN good := good & (before # ".") ELSE good := good & IsAtom(s[i]) END;
+      before := s[i]
+    END;
+    IF good & (before # ".") & IsDomain(s, at + 1) THEN status := Ok END
+  END
+RETURN status
+END CheckAddress;
+
+(* What follows the @. *)
+PROCEDURE Domain*(address: STRING): STRING;
+VAR s: STRING; at: INTEGER;
+BEGIN at := At(address); IF at < LEN(address) THEN ASSERT(Text.Substr(address, at + 1, LEN(address) - at - 1, s)) END
+RETURN s
+END Domain;
+
+(* The same mailbox. Only the domain may differ in upper and lower case, RFC 5321, section 2.4. *)
+PROCEDURE SameAddress*(a, b: STRING): BOOLEAN;
+VAR i, at: INTEGER; same: BOOLEAN;
+BEGIN
+  at := At(a); same := (LEN(a) = LEN(b)) & (At(b) = at);
+  WHILE same & (i < at) DO same := a[i] = b[i]; INC(i) END
+RETURN same & Text.EqualFoldASCII(a, b)
+END SameAddress;
+
+(* ---- Lines ---- *)
+
+PROCEDURE Open*(VAR l: Line; name: STRING);
+BEGIN l.text := name + ":"; l.column := LEN(name) + 1
+END Open;
+
+(* The whole header with its line end. *)
+PROCEDURE Close*(l: Line): STRING;
+RETURN l.text + "\r\n"
+END Close;
+
+(* piece starts with a blank, and there the line may be broken. *)
+PROCEDURE Break(VAR l: Line; piece: STRING);
+BEGIN
+  IF l.column + LEN(piece) > Width THEN l.text := l.text + "\r\n"; l.column := 0 END;
+  l.text := l.text + piece; INC(l.column, LEN(piece))
+END Break;
+
+(* One word or sign that stands for itself. *)
+PROCEDURE Token*(VAR l: Line; token: STRING);
+BEGIN Break(l, " " + token)
+END Token;
+
+(* Text of ASCII with its blanks as they are. A reader who joins the lines gets the same text. *)
+PROCEDURE Plain*(VAR l: Line; s: STRING);
+VAR i, start, next: INTEGER; piece: STRING;
+BEGIN
+  start := 0; i := 0;
+  WHILE i < LEN(s) DO
+    WHILE (i < LEN(s)) & (s[i] = " ") DO INC(i) END; WHILE (i < LEN(s)) & (s[i] # " ") DO INC(i) END;
+    (* Blanks at the end stay with the last word, so that no line is blank. *)
+    next := i; WHILE (next < LEN(s)) & (s[next] = " ") DO INC(next) END; IF next = LEN(s) THEN i := LEN(s) END;
+    ASSERT(Text.Substr(s, start, i - start, piece)); IF start = 0 THEN piece := " " + piece END;
+    Break(l, piece); start := i
+  END
+END Plain;
+
+(* Encoded words, RFC 2047, each with whole characters. *)
+PROCEDURE Encoded*(VAR l: Line; s: STRING);
+VAR data: BYTES; block: ARRAY 45 OF BYTE; out: ARRAY 60 OF BYTE; at, n, i, used, bad: INTEGER; part: Bytes.Range; coded: STRING;   (* LIMITS.md#encoded-words *)
+BEGIN
+  data := Text.Encode(s);
+  WHILE at < LEN(data) DO
+    n := (Width - l.column - 13) DIV 4 * 3; IF n < 12 THEN n := 45 END; IF n > 45 THEN n := 45 END;   (* LIMITS.md#encoded-words *)
+    IF n >= LEN(data) - at THEN n := LEN(data) - at
+    ELSE WHILE (data[at + n] >= 128) & (data[at + n] < 192) DO DEC(n) END END;
+    FOR i := 0 TO n - 1 DO block[i] := data[at + i] END;
+    part.count := n; ASSERT(B64.Encode(block, part, out, used) = 0); part.count := used; ASSERT(Text.DecodeField(out, part, coded, bad) = 0);
+    Token(l, "=?UTF-8?B?" + coded + "?="); INC(at, n)
+  END
+END Encoded;
+
+(* The longest piece that Plain cannot break: blanks and the word after them. *)
+PROCEDURE Longest*(s: STRING): INTEGER;
+VAR i, n, most: INTEGER;
+BEGIN
+  FOR i := 0 TO LEN(s) - 1 DO
+    IF (i > 0) & (s[i] = " ") & (s[i - 1] # " ") THEN n := 0 END;
+    INC(n); IF n > most THEN most := n END
+  END
+RETURN most
+END Longest;
+
+(* A subject or the like. Plain if every reader will then see the same text. *)
+PROCEDURE Unstructured*(VAR l: Line; s: STRING);
+BEGIN
+  IF IsASCII(s) & (Longest(s) <= Neat) & ~Text.Contains(s, "=?") & ((LEN(s) = 0) OR (s[0] # " ") & (s[LEN(s) - 1] # " ")) THEN Plain(l, s)
+  ELSE Encoded(l, s) END
+END Unstructured;
+
+(* The name before an address. *)
+PROCEDURE Phrase*(VAR l: Line; name: STRING);
+VAR i: INTEGER; quote: BOOLEAN; s: STRING;
+BEGIN
+  IF ~IsASCII(name) OR (LEN(name) > Neat) OR Text.Contains(name, "=?") THEN Encoded(l, name)
+  ELSIF LEN(name) > 0 THEN
+    quote := (name[0] = " ") OR (name[LEN(name) - 1] = " ") OR Text.Contains(name, "  ");
+    FOR i := 0 TO LEN(name) - 1 DO
+      IF ~IsAtom(name[i]) & (name[i] # " ") THEN quote := TRUE END;
+      IF (name[i] = "\"") OR (name[i] = "\\") THEN s := s + "\\" END;
+      s := s + STR(name[i])
+    END;
+    IF quote THEN Token(l, "\"" + s + "\"") ELSE Plain(l, name) END
+  END
+END Phrase;
+
+(* ---- Parameters, RFC 2045 and 2231 ---- *)
+
+(* A value such as text/plain; charset=utf-8, broken behind its semicolons. *)
+PROCEDURE Parameters*(VAR l: Line; s: STRING);
+VAR i, start: INTEGER; quoted: BOOLEAN; piece: STRING;
+BEGIN
+  WHILE i < LEN(s) DO
+    IF s[i] = "\"" THEN quoted := ~quoted ELSIF quoted & (s[i] = "\\") THEN INC(i) END;
+    INC(i);
+    IF (i >= LEN(s)) OR ~quoted & (s[i - 1] = ";") THEN
+      ASSERT(Text.Substr(s, start, i - start, piece)); Token(l, piece); WHILE (i < LEN(s)) & (s[i] = " ") DO INC(i) END; start := i
+    END
+  END
+END Parameters;
+
+(* attachment and the name of the file, if it has one: as it is if it fits, else percent-encoded, in numbered pieces if
+   it is long. *)
+PROCEDURE Disposition*(VAR l: Line; name: STRING);
+CONST Digits = "0123456789ABCDEF"; Room = 72;   (* LIMITS.md#plain-file-name *)
+VAR data: BYTES; i, k, number, b: INTEGER; s, piece: STRING;
+BEGIN
+  IF LEN(name) = 0 THEN Token(l, "attachment")
+  ELSE
+    Token(l, "attachment;"); s := "filename=\"";
+    FOR i := 0 TO LEN(name) - 1 DO IF (name[i] = "\\") OR (name[i] = "\"") THEN s := s + "\\" END; s := s + STR(name[i]) END;
+    s := s + "\"";
+    IF IsASCII(name) & (LEN(s) <= Room) THEN Token(l, s)
+    ELSE
+      data := Text.Encode(name); s := "UTF-8''"; i := 0;
+      WHILE i < LEN(data) DO
+        (* One whole character. *)
+        piece := ""; k := i;
+        REPEAT
+          b := data[k];
+          IF (b >= 48) & (b <= 57) OR (b >= 65) & (b <= 90) OR (b >= 97) & (b <= 122) OR (b = 45) OR (b = 46) OR (b = 95) THEN piece := piece + STR(CHR(b))
+          ELSE piece := piece + ("%" + (STR(Digits[b DIV 16]) + STR(Digits[b MOD 16]))) END;
+          INC(k)
+        UNTIL (k = LEN(data)) OR (data[k] < 128) OR (data[k] >= 192);
+        IF LEN(s) + LEN(piece) > Room - 15 THEN Token(l, "filename*" + Text.FromInt(number) + "*=" + s + ";"); INC(number); s := "" END;
+        s := s + piece; i := k
+      END;
+      IF number = 0 THEN Token(l, "filename*=" + s) ELSE Token(l, "filename*" + Text.FromInt(number) + "*=" + s) END
+    END
+  END
+END Disposition;
+
+(* ---- The date ---- *)
+
+PROCEDURE Two(n: INTEGER): STRING;
+RETURN STR(CHR(48 + n DIV 10 MOD 10)) + STR(CHR(48 + n MOD 10))
+END Two;
+
+PROCEDURE Named(names: STRING; index: INTEGER): STRING;
+VAR s: STRING;
+BEGIN ASSERT(Text.Substr(names, 3 * index, 3, s))
+RETURN s
+END Named;
+
+(* Seconds since the start of 1970 in the form of RFC 5322, always in UTC. From 1970 to 9999. *)
+PROCEDURE Date*(seconds: INTEGER): STRING;
+VAR days, rest, era, day, year, month: INTEGER;
+BEGIN
+  days := seconds DIV 86400; rest := seconds MOD 86400;
+  (* Counted from 1 March of the year 0, a leap day is the last day of a year. *)
+  day := days + 719468; era := day DIV 146097; day := day MOD 146097;
+  year := (day - day DIV 1460 + day DIV 36524 - day DIV 146096) DIV 365; day := day - (365 * year + year DIV 4 - year DIV 100);
+  month := (5 * day + 2) DIV 153; day := day - (153 * month + 2) DIV 5 + 1; year := year + 400 * era;
+  month := month + 2; IF month > 11 THEN DEC(month, 12); INC(year) END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN Named("ThuFriSatSunMonTueWed", days MOD 7) + ", " + Text.FromInt(day) + " " + Named("JanFebMarAprMayJunJulAugSepOctNovDec", month) + " "
+     + Text.FromInt(year) + " " + Two(rest DIV 3600) + ":" + Two(rest DIV 60 MOD 60) + ":" + Two(rest MOD 60) + " +0000"
+END Date;
+END SMTP.Header.

@@ -1,0 +1,149 @@
+(* Servers that break off, are silent, or never stop. *)
+MODULE Broken;
+IMPORT SMTP, Mail := SMTP.Mail, R := Relay, Peer, Wire, IO, IO.Console, Text;
+
+VAR m: Mail.Message; r: SMTP.Report; c: SMTP.Client; quick: SMTP.Options;
+
+(* The script up to a place: 0 before the greeting, 1 before the answer to EHLO, 2 to MAIL, 3 to RCPT, 4 to DATA, 5 in the
+   middle of the message, 6 after its last byte. *)
+PROCEDURE Upto(place: INTEGER);
+BEGIN
+  Peer.Accept;
+  IF place > 0 THEN Peer.Say("220 a\r\n"); Peer.HearLine END;
+  IF place > 1 THEN Peer.Say("250 a\r\n"); Peer.HearLine END;
+  IF place > 2 THEN Peer.Say("250 a\r\n"); Peer.HearLine END;
+  IF place > 3 THEN Peer.Say("250 a\r\n"); Peer.HearLine END;
+  IF place > 4 THEN Peer.Say("354 a\r\n"); IF place = 5 THEN Peer.Hear(50) ELSE Peer.HearMessage END END
+END Upto;
+
+(* Send ends this way, and nothing is tried a second time. *)
+PROCEDURE Ends(want: INTEGER);
+BEGIN
+  ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", m, quick, r), want)); ASSERT((r.status = want) & (r.accepted = 0)); IF r.count > 0 THEN ASSERT(r.recipients[0].status = want) END; ASSERT(Peer.Untouched())
+END Ends;
+
+PROCEDURE Cuts;
+VAR place, want: INTEGER; long, drip: STRING; big: Mail.Message;
+BEGIN
+  R.Write(m, "ann@example.org");
+  ASSERT(Text.Repeat("0123456789", 199, drip)); drip := "250-" + drip;
+  FOR place := 0 TO 6 DO
+    Peer.Scene("Broken.Cuts, place " + Text.FromInt(place));
+    want := SMTP.Lost; IF place = 6 THEN want := SMTP.DeliveryUnknown END;
+    IF place # 5 THEN
+      Upto(place); Peer.Hang; Peer.Go; Ends(want);
+      (* In the middle of an answer. *)
+      Upto(place); Peer.Say("250 o"); Peer.Hang; Peer.Go; Ends(want);
+      (* Silence. *)
+      want := SMTP.TimedOut; IF place = 6 THEN want := SMTP.DeliveryUnknown END;
+      quick.timeoutMillis := 300; IF place = 6 THEN quick.timeoutMillis := 5000; quick.answerMillis := 300 END; Upto(place); Peer.Go; R.Begin; Ends(want); R.Took(290, 3000);
+      (* A byte now and then does not move the deadline. *)
+      IF place < 6 THEN Upto(place); Peer.Pieces(1); Peer.Say(drip); Peer.Go; R.Begin; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", m, quick, r), want)); R.Took(290, 2200); Peer.Settle END;
+      quick.timeoutMillis := 5000; quick.answerMillis := 600000
+    END
+  END;
+  (* A server that refuses the message before it has read it. What the system does not take whole is in tests/full. *)
+  Peer.Scene("Broken.Cuts, refused early"); big := m; ASSERT(Text.Repeat("0123456789\n", 17000, long)); ASSERT(Mail.Text(big, long) = 0);
+  (* The server does not answer the goodbye. It gives up after 60 seconds, so a client that never sets a new period must end before that. *)
+  quick.answerMillis := 5000; Upto(5); Peer.Say("552 too big\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", big, quick, r), SMTP.Refused)); ASSERT((r.code = 552) & (r.answer = "too big") & (r.recipients[0].status = SMTP.Refused)); quick.answerMillis := 600000
+END Cuts;
+
+(* The client cannot write on: a real system holds no more. Only for Linux, see Wire.Fits. tests/full has the same with a stand-in, on
+   every system. *)
+PROCEDURE Blocked;
+VAR long: STRING; big: Mail.Message; size: INTEGER;
+BEGIN
+  IF Wire.TooMany("Broken.Blocked", size) THEN
+    big := m; ASSERT(Text.Repeat("0123456789\n", size DIV 12 + 1, long));   (* 12 bytes on the way *) ASSERT(Mail.Text(big, long) = 0);
+    quick.timeoutMillis := 5000; Upto(5); Peer.Hang; Peer.Go; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", big, quick, r), SMTP.Lost)); quick.timeoutMillis := 1000;
+    (* What moved at the beginning does not count again. *)
+    Upto(5); Peer.Pause(5000); Peer.Hang; Peer.Go; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", big, quick, r), SMTP.TimedOut)); Peer.Settle;
+    (* A server that refuses it before its end and reads no more. *)
+    quick.timeoutMillis := 2000; Upto(5); Peer.Say("552 too big\r\n"); Peer.Pause(3000); Peer.Go; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", big, quick, r), SMTP.Refused));
+    ASSERT((r.code = 552) & (r.answer = "too big") & (r.recipients[0].status = SMTP.Refused)); Peer.Settle; quick.timeoutMillis := 5000
+  END
+END Blocked;
+
+(* What takes several times as long as timeoutMillis, but comes forward. The message is larger than what systems hold, and
+   only its first part is taken slowly: what waits in the system moves nothing that the client could count. *)
+PROCEDURE Slow;
+VAR long: STRING; big, four: Mail.Message; i, step, rest: INTEGER;
+
+  (* The first pieces slowly, and then the rest. HearMessage takes only the end, because it reads byte by byte. A line has
+     12 bytes on the way. *)
+  PROCEDURE Taken;
+  VAR i: INTEGER;
+  BEGIN Upto(5); FOR i := 1 TO 10 DO Peer.Hear(step); Peer.Pause(300) END; Peer.Hear(rest - 1000); Peer.HearMessage; Peer.Say("250 a\r\n"); Peer.HearAll; Peer.Go; R.Begin
+  END Taken;
+
+  (* Each word of the server after this time. *)
+  PROCEDURE Hesitate(pause: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    Upto(2); Peer.Pause(pause); Peer.Say("250 a\r\n"); FOR i := 1 TO 4 DO Peer.HearLine; Peer.Pause(pause); Peer.Say("250 a\r\n") END;
+    Peer.HearLine; Peer.Pause(pause); Peer.Say("354 a\r\n"); Peer.HearMessage; Peer.Pause(3 * pause); Peer.Say("250 a\r\n"); Peer.HearAll; Peer.Go; R.Begin
+  END Hesitate;
+BEGIN
+  R.Write(m, "ann@example.org"); quick.timeoutMillis := 2000;
+  IF Wire.Slowly("Broken.Slow, slow reader", step, rest) THEN
+    big := m; ASSERT(Text.Repeat("0123456789\n", (10 * step + rest) DIV 12, long)); ASSERT(Mail.Text(big, long) = 0);
+    Taken; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", big, quick, r), SMTP.Ok)); R.Took(2900, 60000); Peer.Settle
+  END;
+  quick.timeoutMillis := 1000;
+  (* Each receiver has the time, and the answer after the message has one of its own. *)
+  four := m; ASSERT(Mail.To(four, "bob@example.org", "") = 0); ASSERT(Mail.To(four, "cal@example.org", "") = 0); ASSERT(Mail.To(four, "dan@example.org", "") = 0);
+  Hesitate(600); ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", four, quick, r), SMTP.Ok)); R.Took(5300, 60000); ASSERT(r.accepted = 4); Peer.Settle;
+  (* Nothing extends the login, however little leastRate is. *)
+  quick.timeoutMillis := 3000; quick.leastRate := 1; Upto(1); Peer.Go; R.Begin; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", m, quick, r), SMTP.TimedOut)); R.Took(2990, 5900); Peer.Settle; quick.timeoutMillis := 1000; quick.leastRate := 1024;
+  (* The end that nothing moves. SendWith is one call. *)
+  quick.longestMillis := 3000; Hesitate(600); ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", four, quick, r), SMTP.TimedOut)); R.Took(2990, 5000); Peer.Settle;
+  Peer.Accept; Peer.Pause(900); Peer.Say("220 a\r\n"); FOR i := 1 TO 3 DO R.Answer("250 a\r\n") END; R.Answer("354 a\r\n"); Peer.HearMessage; Peer.Pause(2600); Peer.Say("250 a\r\n"); Peer.HearAll; Peer.Go;
+  R.Begin; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", m, quick, r), SMTP.DeliveryUnknown)); R.Took(2990, 6000); Peer.Settle;
+  quick.timeoutMillis := 60000; quick.longestMillis := 300; Peer.Accept; Peer.HearAll; Peer.Go; R.Begin; ASSERT(Peer.Is(SMTP.SendWith("127.0.0.1", m, quick, r), SMTP.TimedOut)); R.Took(290, 5000); Peer.Settle;
+  quick := R.options
+END Slow;
+
+(* Answers without an end, and other nonsense. *)
+PROCEDURE Endless;
+VAR many: STRING;
+BEGIN
+  ASSERT(Text.Repeat("220-a\r\n", 200, many)); Peer.Accept; Peer.Say(many); Peer.HearAll; Peer.Go; Ends(SMTP.Corrupt); ASSERT(Text.Repeat("220 ", 1000, many)); Peer.Accept; Peer.Say(many); Peer.HearAll; Peer.Go; Ends(SMTP.Corrupt);
+  Peer.Accept; Peer.Say("SSH-2.0-x\r\n"); Peer.HearAll; Peer.Go; Ends(SMTP.Corrupt); Upto(6); Peer.Say("what?\r\n"); Peer.HearAll; Peer.Go; Ends(SMTP.DeliveryUnknown);
+  Peer.Accept; Peer.Say("421 full\r\n"); Peer.HearAll; Peer.Go; Ends(SMTP.TryLater); ASSERT((r.code = 421) & (r.answer = "full")); Peer.Accept; Peer.Say("554 never\r\n"); Peer.HearAll; Peer.Go; Ends(SMTP.Refused)
+END Endless;
+
+(* The server says goodbye while nobody asks. How soon that has arrived, nobody can say: the message is refused with these words either
+   way, but only if they have arrived does the client send nothing more. So there are more tries, with ever longer waits between, until
+   one of them sees it in time. The first ones do, and the longest wait of 8 seconds only ends a test that would never end. tests/full
+   checks the rest without a clock. *)
+PROCEDURE Noticed(): BOOLEAN;
+VAR wait, tries: INTEGER; seen: BOOLEAN; heard: STRING;
+BEGIN
+  wait := 1;
+  WHILE ~seen & (wait <= 8192) DO
+    R.Open(c); Peer.Say("421 idle\r\n"); Peer.HearAll; Peer.Go; Wire.Sleep(wait); wait := 2 * wait;
+    ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.TryLater)); ASSERT((r.code = 421) & (r.answer = "idle")); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Closed)); SMTP.Close(c);
+    heard := Peer.Heard(); ASSERT((heard = "") OR Text.StartsWith(heard, "MAIL FROM:")); seen := heard = ""; INC(tries)
+  END;
+  ASSERT(Console.PrintLine("Broken.Noticed: tries " + Text.FromInt(tries)) = IO.Ok)   (* usually one or two *)
+RETURN seen
+END Noticed;
+
+(* The client is ready or closed, and never in between. *)
+PROCEDURE After;
+VAR copy: SMTP.Client;
+BEGIN
+  R.Open(c); copy := c; R.Answer("250 ok\r\n"); Peer.HearLine; Peer.Hang; Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Lost)); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Closed)); ASSERT(Peer.Is(SMTP.Deliver(copy, m, r), SMTP.Closed)); ASSERT(Peer.Untouched()); SMTP.Close(copy);
+  (* The server does not take RSET: the message is refused all the same. *)
+  R.Open(c); R.Answer("550 no\r\n"); R.Answer("500 what?\r\n"); Peer.HearAll; Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Refused)); ASSERT((r.code = 550) & (r.answer = "no")); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Closed)); SMTP.Close(c);
+  (* The server went away while nobody asked, with or without a word. *)
+  ASSERT(Noticed()); (* the words of a real server *)
+  R.Open(c); Peer.Hang; Peer.Go; ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Lost)); ASSERT(Peer.Is(SMTP.Deliver(c, m, r), SMTP.Closed)); SMTP.Close(c);
+  (* Goodbye waits a second at most. *)
+  R.Open(c); R.Begin; SMTP.Close(c); R.Took(900, 3000)
+END After;
+
+PROCEDURE Run*;
+BEGIN quick := R.options; Peer.Scene("Broken.Cuts"); Cuts; Peer.Scene("Broken.Blocked"); Blocked; Peer.Scene("Broken.Endless"); Endless; Peer.Scene("Broken.After"); After; Peer.Scene("Broken.Slow"); Slow
+END Run;
+END Broken.

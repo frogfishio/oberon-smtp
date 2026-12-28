@@ -1,0 +1,348 @@
+MODULE Main;
+(* SMTP.Protocol against scripts: what is said, what must come back, and every answer cut into small pieces. *)
+IMPORT P := SMTP.Protocol, Mail := SMTP.Mail, Text;
+
+CONST Hello = "EHLO [127.0.0.1]\r\n";
+
+VAR s: P.Session; setup: P.Setup; cut: INTEGER; r: P.Result; m: Mail.Message;
+
+(* ---- The two sides ---- *)
+
+(* The server says this, cut bytes at a time. *)
+PROCEDURE SayBytes(data: BYTES);
+VAR block: ARRAY 100 OF BYTE; at, n: INTEGER;
+BEGIN
+  WHILE at < LEN(data) DO n := 0; WHILE (n < cut) & (at < LEN(data)) DO block[n] := data[at]; INC(n); INC(at) END; P.Feed(s, block, n) END
+END SayBytes;
+
+PROCEDURE Say(text: STRING);
+BEGIN SayBytes(Text.Encode(text))
+END Say;
+
+(* The client says this and nothing else, taken cut bytes at a time. *)
+PROCEDURE Hears(text: STRING): BOOLEAN;
+VAR want: BYTES; block: ARRAY 100 OF BYTE; at, n, i, gone: INTEGER; same: BOOLEAN;
+BEGIN
+  want := Text.Encode(text); same := TRUE;
+  WHILE same & (P.Step(s) = P.Sending) DO
+    P.Output(s, block, n); ASSERT(n > 0); gone := n; IF gone > cut THEN gone := cut END;
+    FOR i := 0 TO gone - 1 DO same := same & (at + i < LEN(want)) & (block[i] = want[at + i]) END;
+    P.Sent(s, gone); INC(at, gone)
+  END
+RETURN same & (at = LEN(want))
+END Hears;
+
+PROCEDURE Ended(reason: INTEGER): BOOLEAN;
+RETURN (P.Step(s) = P.Over) & (P.Failure(s) = reason) & ~P.IsDelivering(s)
+END Ended;
+
+PROCEDURE Begin(user, password: STRING; startTLS: BOOLEAN);
+BEGIN setup.helloName := "[127.0.0.1]"; setup.user := user; setup.password := password; setup.startTLS := startTLS; setup.isProtected := FALSE; ASSERT(P.Open(s, setup) = P.Ok)
+END Begin;
+
+(* Ready to deliver. offers are more lines of the answer to EHLO. *)
+PROCEDURE Greeted(offers: STRING);
+BEGIN Begin("", "", FALSE); Say("220 relay.example.org ESMTP\r\n"); ASSERT(Hears(Hello)); Say("250-relay.example.org\r\n" + offers + "250 HELP\r\n"); ASSERT(P.Step(s) = P.Ready)
+END Greeted;
+
+PROCEDURE Write(to, cc: STRING; text: STRING);
+BEGIN ASSERT(Mail.Write(m, "app@example.org", to, "Tide", text) = Mail.Ok); IF LEN(cc) > 0 THEN ASSERT(Mail.CC(m, cc, "") = Mail.Ok) END
+END Write;
+
+(* What must be on the wire: the message with a dot before each dot at the start of a line, and the end. *)
+PROCEDURE Wire(m: Mail.Message): STRING;
+VAR data: BYTES; text, result: STRING; at: INTEGER;
+BEGIN ASSERT(Mail.Format(m, data) = Mail.Ok); ASSERT(Text.Decode(data, text, at) = 0); ASSERT(Text.Replace("\r\n" + text, "\r\n.", "\r\n..", result)); ASSERT(Text.RemovePrefix(result, "\r\n", text))
+RETURN text + ".\r\n"
+END Wire;
+
+(* ---- The good way ---- *)
+
+PROCEDURE CheckWhole;
+VAR code: INTEGER; answer, size: STRING; data: BYTES;
+BEGIN
+  Begin("ann", "tidal", FALSE); ASSERT(P.Step(s) = P.Waiting); Say("220-relay.example.org\r\n220 ready\r\n"); ASSERT(Hears(Hello));
+  Say("250-relay.example.org greets you\r\n250-PIPELINING\r\n250-SIZE 10000000\r\n250-8BITMIME\r\n250-STARTTLS\r\n250-AUTH LOGIN PLAIN\r\n250 HELP\r\n");
+  ASSERT(Hears("AUTH PLAIN AGFubgB0aWRhbA==\r\n")); Say("235 2.7.0 good\r\n"); ASSERT(P.Step(s) = P.Ready);
+  Write("bob@example.org", "eve@example.org", ".\n..\nend\n.\n"); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(P.IsDelivering(s) & (P.Deliver(s, m) = P.InvalidState));
+  ASSERT(Mail.Format(m, data) = 0); size := Text.FromInt(LEN(data));
+  ASSERT(Hears("MAIL FROM:<app@example.org> SIZE=" + size + "\r\n")); Say("250 ok\r\n"); ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("250 ok\r\n"); ASSERT(Hears("RCPT TO:<eve@example.org>\r\n")); Say("251 will forward\r\n");
+  ASSERT(Hears("DATA\r\n")); Say("354 go on\r\n"); ASSERT(Hears(Wire(m))); ASSERT(P.IsDelivering(s) & (P.Step(s) = P.Waiting)); Say("250-2.0.0\r\n250 queued as 17\r\n");
+  ASSERT((P.Step(s) = P.Ready) & ~P.IsDelivering(s)); P.Delivered(s, r); ASSERT((r.status = P.Ok) & (r.count = 2) & (r.accepted = 2) & (r.code = 250) & (r.answer = "2.0.0 queued as 17"));
+  ASSERT((r.recipients[1].address = "eve@example.org") & (r.recipients[1].code = 251) & (r.recipients[1].status = P.Ok) & (r.recipients[1].answer = "will forward"));
+  Write("bob@example.org", "", ""); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Mail.Format(m, data) = 0); ASSERT(Hears("MAIL FROM:<app@example.org> SIZE=" + Text.FromInt(LEN(data)) + "\r\n")); Say("250 ok\r\n");
+  ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("250 ok\r\n"); ASSERT(Hears("DATA\r\n")); Say("354 go on\r\n"); ASSERT(Hears(Wire(m))); Say("250 ok\r\n"); P.Delivered(s, r); ASSERT((r.status = P.Ok) & (r.count = 1));
+  ASSERT(P.Quit(s) = P.Ok); ASSERT(Hears("QUIT\r\n")); Say("221 bye\r\n"); ASSERT(P.Step(s) = P.Over); P.LastAnswer(s, code, answer); ASSERT((code = 221) & (answer = "bye")); ASSERT(P.Quit(s) = P.InvalidState); ASSERT(P.Deliver(s, m) = P.InvalidState)
+END CheckWhole;
+
+PROCEDURE CheckLogin;
+BEGIN
+  Begin("ann", "tidal", FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 auth CRAM-MD5 login\r\n"); ASSERT(Hears("AUTH LOGIN\r\n")); Say("334 VXNlcm5hbWU6\r\n"); ASSERT(Hears("YW5u\r\n"));
+  Say("334 UGFzc3dvcmQ6\r\n"); ASSERT(Hears("dGlkYWw=\r\n")); Say("235 ok\r\n"); ASSERT(P.Step(s) = P.Ready);
+  (* Nothing both know, or no login at all: the password stays here. *)
+  Begin("ann", "tidal", FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250-AUTH=PLAIN\r\n250-XAUTH PLAIN\r\n250 AUTH CRAM-MD5 PLAINX\r\n"); ASSERT(Ended(P.Unsupported) & Hears(""));
+  Begin("ann", "tidal", FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("502 no\r\n"); ASSERT(Hears("HELO [127.0.0.1]\r\n")); Say("250-a\r\n250 AUTH PLAIN\r\n"); ASSERT(Ended(P.Unsupported));
+  (* Settings that make no sense. *)
+  setup.user := ""; ASSERT(P.Open(s, setup) = P.Syntax); setup.user := "a\u{0}b"; ASSERT(P.Open(s, setup) = P.Syntax); setup.user := "a"; setup.password := ""; ASSERT(P.Open(s, setup) = P.Syntax);
+  ASSERT(Text.Repeat("p", 255, setup.password)); ASSERT(P.Open(s, setup) = P.Ok); setup.user := setup.password; ASSERT(P.Open(s, setup) = P.Ok); setup.password := setup.password + "p"; ASSERT(P.Open(s, setup) = P.TooLarge); setup.password := "p";
+  setup.helloName := "a b"; ASSERT(P.Open(s, setup) = P.Syntax); setup.helloName := "a\r\nQUIT"; ASSERT(P.Open(s, setup) = P.Syntax); setup.helloName := ""; ASSERT(P.Open(s, setup) = P.Syntax); setup.helloName := "[]"; ASSERT(P.Open(s, setup) = P.Syntax); setup.helloName := "[a]\r\n]"; ASSERT(P.Open(s, setup) = P.Syntax);
+  setup.helloName := "[IPv6:::1]"; ASSERT(P.Open(s, setup) = P.Ok); setup.helloName := "mail.example.org"; ASSERT(P.Open(s, setup) = P.Ok)
+END CheckLogin;
+
+PROCEDURE CheckTLS;
+BEGIN
+  ASSERT(P.Open(s, setup) = P.Ok); ASSERT(P.Secured(s) = P.InvalidState);
+  Begin("ann", "tidal", TRUE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250-SIZE 10\r\n250-AUTH PLAIN\r\n250 STARTTLS\r\n"); ASSERT(Hears("STARTTLS\r\n")); Say("220 go\r\n"); ASSERT(P.Step(s) = P.Upgrading);
+  ASSERT(P.Deliver(s, m) = P.InvalidState); ASSERT(P.Secured(s) = P.Ok); ASSERT(Hears(Hello));
+  (* What was offered before counts no more, neither the login nor the size. *)
+  Say("250-a\r\n250-STARTTLS\r\n250 AUTH LOGIN\r\n"); ASSERT(Hears("AUTH LOGIN\r\n")); Say("334 a\r\n"); ASSERT(Hears("YW5u\r\n")); Say("334 a\r\n"); ASSERT(Hears("dGlkYWw=\r\n")); Say("235 ok\r\n");
+  Write("bob@example.org", "", "0123456789"); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n"));
+  (* Bytes before the change: in the same piece, or in the next. *)
+  Begin("", "", TRUE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250 STARTTLS\r\n"); ASSERT(Ended(P.NotEncrypted));
+  Begin("", "", TRUE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 STARTTLS\r\n"); ASSERT(Hears("STARTTLS\r\n")); Say("220 go\r\n2"); ASSERT(Ended(P.Corrupt) & (P.Secured(s) = P.InvalidState));
+  Begin("", "", TRUE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("500 a\r\n"); ASSERT(Ended(P.NotEncrypted));
+  (* Protected from the start: there is nothing to ask for. *)
+  setup.isProtected := TRUE; ASSERT(P.Open(s, setup) = P.Ok); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 STARTTLS\r\n"); ASSERT(P.Step(s) = P.Ready)
+END CheckTLS;
+
+(* A server that says the login back. Its words are dropped, whatever form the password has in them. *)
+PROCEDURE CheckEcho;
+VAR code, i, count: INTEGER; answer, long, crowd, crowd16, blank: STRING;
+  PROCEDURE Echo(offer, words, want: STRING);
+  BEGIN
+    Begin("ann", "tidal", FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 AUTH " + offer + "\r\n");
+    IF offer = "PLAIN" THEN ASSERT(Hears("AUTH PLAIN AGFubgB0aWRhbA==\r\n")) ELSE ASSERT(Hears("AUTH LOGIN\r\n")); Say("334 a\r\n"); ASSERT(Hears("YW5u\r\n")); Say("334 a\r\n"); ASSERT(Hears("dGlkYWw=\r\n")) END;
+    Say(words + "\r\n"); ASSERT(Ended(P.Denied)); P.LastAnswer(s, code, answer); ASSERT((code = 535) & (answer = want))
+  END Echo;
+
+  (* Up to the password of AUTH LOGIN, which has gone out. *)
+  PROCEDURE LogIn(password, coded: STRING);
+  BEGIN
+    Begin("ann", password, FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 AUTH LOGIN\r\n"); ASSERT(Hears("AUTH LOGIN\r\n"));
+    Say("334 a\r\n"); ASSERT(Hears("YW5u\r\n")); Say("334 a\r\n"); ASSERT(Hears(coded + "\r\n"))
+  END LogIn;
+
+  (* The place in the table of SMTP.Protocol for the four letters that stand for i. *)
+  PROCEDURE Four(i: INTEGER; VAR letters: STRING): INTEGER;
+  VAR k, n, run: INTEGER;
+  BEGIN
+    n := i; letters := "";
+    FOR k := 1 TO 4 DO run := run * 256 + 65 + n MOD 26; letters := letters + STR(CHR(65 + n MOD 26)); n := n DIV 26 END
+  RETURN run * 1103515245 DIV 100000000H MOD 4096
+  END Four;
+
+  PROCEDURE LastWords(): STRING;
+  BEGIN P.LastAnswer(s, code, answer)
+  RETURN answer
+  END LastWords;
+
+  PROCEDURE Told(want: STRING);
+  BEGIN P.LastAnswer(s, code, answer); ASSERT(answer = want)
+  END Told;
+BEGIN
+  Echo("PLAIN", "535 wrong tid", "wrong tid"); Echo("PLAIN", "535 wrong tida", ""); Echo("PLAIN", "535 idal", ""); Echo("PLAIN", "535 tidal is wrong", ""); Echo("LOGIN", "535-no\r\n535 not tidal", ""); Echo("LOGIN", "535 got dGlkYWw=", ""); Echo("PLAIN", "535 got AGFubgB0aWRhbA==", "");
+  (* Parts of these forms, and that of "x tidal" and of "xy tidal", as if the server had added a name. The Base64 of the user alone is none. *)
+  Echo("PLAIN", "535 got GlkY", ""); Echo("PLAIN", "535 got B0aWRhb", ""); Echo("PLAIN", "535 got eCB0aWRhbA==", ""); Echo("PLAIN", "535 got eHkgdGlkYWw=", ""); Echo("PLAIN", "535 got AGFubg", "got AGFubg");
+  (* Before the password has gone out it is not compared with anything, since that takes time, and time would tell a server about it that has proved
+     nothing. So all that is said before is told as it is: the greeting, the answers to EHLO and to STARTTLS, and those of AUTH LOGIN up to the user. *)
+  Begin("ann", "tidal", TRUE); Say("220-tidal\r\n220 dGlkYWw=\r\n"); Told("tidal dGlkYWw="); ASSERT(Hears(Hello)); Say("250-tidal\r\n"); Told("tidal"); Say("250 STARTTLS\r\n"); Told("tidal STARTTLS");
+  ASSERT(Hears("STARTTLS\r\n")); Say("454 no tidal\r\n"); ASSERT(Ended(P.NotEncrypted)); Told("no tidal");
+  Begin("ann", "tidal", TRUE); Say("554 tidal\r\n"); ASSERT(P.Step(s) = P.Over); Told("tidal"); Begin("ann", "tidal", TRUE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250 tidal\r\n"); ASSERT(Ended(P.NotEncrypted)); Told("tidal");
+  Begin("ann", "tidal", TRUE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 STARTTLS\r\n"); ASSERT(Hears("STARTTLS\r\n")); Say("220 tidal\r\n"); Told("tidal"); ASSERT(P.Secured(s) = P.Ok); ASSERT(Hears(Hello));
+  Say("250-tidal\r\n250 AUTH LOGIN\r\n"); Told("tidal AUTH LOGIN"); ASSERT(Hears("AUTH LOGIN\r\n")); Say("334 tidal\r\n"); Told("tidal"); ASSERT(Hears("YW5u\r\n")); Say("334 tidal\r\n"); Told("tidal"); ASSERT(Hears("dGlkYWw=\r\n")); Say("235 tidal\r\n"); Told("");
+  (* A password too short for four in a row: as it is, in its own Base64, and in that of the whole login. *)
+  LogIn("ab", "YWI="); Say("535 no ab here\r\n"); ASSERT(Ended(P.Denied)); P.LastAnswer(s, code, answer); ASSERT(answer = "");   (* short *)
+  LogIn("ab", "YWI="); Say("535 no YWI= here\r\n"); ASSERT(Ended(P.Denied)); P.LastAnswer(s, code, answer); ASSERT(answer = "");   (* short, coded *)
+  LogIn("ab", "YWI="); Say("535 no AGFubgBhYg== here\r\n"); ASSERT(Ended(P.Denied)); P.LastAnswer(s, code, answer); ASSERT(answer = "");   (* short, with the user *)
+  LogIn("ab", "YWI="); Say("535 no YWI here\r\n"); ASSERT(LastWords() = ""); (* without the sign at the end *) LogIn("ab", "YWI="); Say("535 no AGFubgBhYg here\r\n"); Told("");
+  (* Across two lines, which are told with a blank between them, and in the last of many lines. *)
+  LogIn("ti dal", "dGkgZGFs"); Say("535-ti\r\n535 dal\r\n"); ASSERT(Ended(P.Denied)); Told("");
+  (* Here only three characters of the line before, or two, and a blank make four in a row: a comparison that begins with the new line, or
+     one character too late, finds nothing. *)
+  LogIn("tid al", "dGlkIGFs"); Say("535-no tid\r\n535 no\r\n"); ASSERT(Ended(P.Denied)); P.LastAnswer(s, code, answer); ASSERT(answer = "");   (* three and the blank *)
+  LogIn("ti dal", "dGkgZGFs"); Say("535-no ti\r\n535 done\r\n"); ASSERT(Ended(P.Denied)); Told("");   (* two, the blank and one *)
+  LogIn("ti dal", "dGkgZGFs"); FOR i := 1 TO 40 DO Say("535-" + (Text.FromInt(1000 + i) + "\r\n")) END; Say("535-dGkg\r\n"); Told(""); Say("535 no\r\n"); Told("no");
+  (* An answer that is made to fill one place of the table is dropped as well: 17 runs share it. 16 are told. *)
+  i := 0; WHILE count < 17 DO IF Four(i, long) = 7 THEN INC(count); IF count = 17 THEN LogIn("tidal", "dGlkYWw="); Say("535" + crowd + "\r\n"); Told(crowd16) END; crowd := crowd + (" " + long); crowd16 := crowd16 + (blank + long); blank := " " END; INC(i) END;
+  LogIn("tidal", "dGlkYWw="); Say("535" + crowd + "\r\n"); Told("");
+  (* It counts for the whole conversation: in the answer to the login itself, to a receiver, to the message, in a goodbye, and in an answer that is not finished. *)
+  Begin("ann", "tidal", FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 AUTH PLAIN\r\n"); ASSERT(Hears("AUTH PLAIN AGFubgB0aWRhbA==\r\n")); Say("235 hello tidal\r\n"); P.LastAnswer(s, code, answer); ASSERT((code = 235) & (answer = ""));
+  Write("ann@example.org", "bob@example.org", "x"); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")); Say("250 ok\r\n"); ASSERT(Hears("RCPT TO:<ann@example.org>\r\n")); Say("550 no dGlkYWw= here\r\n");
+  ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("550 no bob\r\n"); ASSERT(Hears("RSET\r\n")); P.Delivered(s, r); ASSERT((r.recipients[0].code = 550) & (r.recipients[0].answer = "") & (r.recipients[1].answer = "no bob"));
+  Say("250 ok\r\n"); ASSERT(P.Step(s) = P.Ready); Say("421-tidal\r\n42"); P.LastAnswer(s, code, answer); ASSERT(answer = ""); P.Stop(s, P.Lost); P.LastAnswer(s, code, answer); ASSERT(answer = "")
+END CheckEcho;
+
+(* Only a part of an answer that nobody asked for has arrived. Nothing is sent, and the words are not told. *)
+PROCEDURE CheckHalf;
+VAR code: INTEGER; answer: STRING;
+
+  PROCEDURE Half(words: STRING; want, number: INTEGER);
+  BEGIN
+    Greeted(""); Write("ann@example.org", "", "x"); Say(words); ASSERT(P.Step(s) = P.Ready); ASSERT(P.Deliver(s, m) = want); (* before a byte goes out *)
+    ASSERT(Ended(want) & Hears("")); P.LastAnswer(s, code, answer); ASSERT((code = number) & (answer = ""))
+  END Half;
+BEGIN
+  Half("421", P.TryLater, 421); Half("421 id", P.TryLater, 421); Half("421 idle\r", P.TryLater, 421); Half("\r", P.Corrupt, 0); Half("421-idle\r\n", P.TryLater, 421); Half("421-idle\r\n42", P.TryLater, 421);
+  Half("4", P.Corrupt, 0); Half("42", P.Corrupt, 0); Half("4211", P.Corrupt, 0); Half("250 o", P.Corrupt, 0); Half("250-ok\r\n25", P.Corrupt, 0)
+END CheckHalf;
+
+(* What is longer than MaxAnswer is cut. Wherever that cuts the password, no beginning of it is left. safe is what stands before it in words. *)
+PROCEDURE CheckCut;
+VAR n, code: INTEGER; long, answer: STRING;
+
+  PROCEDURE Safe(want: INTEGER; words: STRING);
+  BEGIN P.LastAnswer(s, code, answer); ASSERT(code = want); ASSERT(Text.StartsWith(words, answer)) (* no beginning of it *)
+  END Safe;
+
+  (* In the answer to the login itself, and in a later one. *)
+  PROCEDURE Cut(password, login, words, safe: STRING);
+  BEGIN
+    FOR n := P.MaxAnswer - LEN(words) - 1 TO P.MaxAnswer DO
+      ASSERT(Text.Repeat("x", n, long));
+      Begin("ann", password, FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 AUTH PLAIN\r\n"); ASSERT(Hears("AUTH PLAIN " + (login + "\r\n"))); Say("535 " + long + words + "\r\n"); Safe(535, long + safe);
+      Begin("ann", password, FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 AUTH PLAIN\r\n"); ASSERT(Hears("AUTH PLAIN " + (login + "\r\n"))); Say("235 ok\r\n");
+      Write("ann@example.org", "", "x"); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")); Say("550 " + long + words + "\r\n"); Safe(550, long + safe)
+    END
+  END Cut;
+BEGIN
+  Cut("hunter2", "AGFubgBodW50ZXIy", "hunter2", ""); Cut("hunter2", "AGFubgBodW50ZXIy", "aHVudGVyMg==", ""); Cut("hunter2", "AGFubgBodW50ZXIy", "AGFubgBodW50ZXIy", "AGFubg");
+  Cut("abc", "AGFubgBhYmM=", "abc", ""); Cut("abc", "AGFubgBhYmM=", "YWJj", ""); Cut("abc", "AGFubgBhYmM=", "AGFubgBhYmM=", "AGFubg"); Cut("ab", "AGFubgBhYg==", "AGFubgBhYg", "AGFubg");
+  (* Nothing more is lost, neither there nor in the answer to the login. *)
+  ASSERT(LEN(answer) = P.MaxAnswer - 4);
+  Begin("ann", "ab", FALSE); Say("220 a\r\n"); ASSERT(Hears(Hello)); Say("250-a\r\n250 AUTH PLAIN\r\n"); ASSERT(Hears("AUTH PLAIN AGFubgBhYg==\r\n")); Say("535 " + long + "\r\n"); P.LastAnswer(s, code, answer); ASSERT(LEN(answer) = P.MaxAnswer - 4)
+END CheckCut;
+
+(* A dot at the start of a line, wherever the pieces are cut. *)
+PROCEDURE CheckDots;
+VAR shift: INTEGER; lines, text: STRING;
+BEGIN
+  ASSERT(Text.Repeat(".23456789012\n", 1400, lines));
+  FOR shift := 0 TO 14 DO
+    ASSERT(Text.Repeat("x", shift, text)); Greeted(""); Write("bob@example.org", "", text + "\n.\n..\n" + lines); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")); Say("250 a\r\n");
+    ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("250 a\r\n"); ASSERT(Hears("DATA\r\n")); Say("354 a\r\n"); ASSERT(Hears(Wire(m))); Say("250 a\r\n"); P.Delivered(s, r); ASSERT(r.status = P.Ok)
+  END
+END CheckDots;
+
+(* The start of an answer that comes before its command is out is not taken for the start of the next one. *)
+PROCEDURE CheckEarly;
+VAR ignored: BOOLEAN;
+BEGIN
+  Begin("", "", FALSE); Say("220 a\r\n2"); ignored := Hears(Hello); ASSERT(Ended(P.Corrupt)); Begin("", "", FALSE); Say("220 a\r\n250-a\r\n"); ignored := Hears(Hello); ASSERT(Ended(P.Corrupt)); Begin("", "", FALSE); Say("220 a\r\n\r"); ignored := Hears(Hello); ASSERT(Ended(P.Corrupt));
+  Greeted(""); Write("bob@example.org", "", "x"); ASSERT(P.Deliver(s, m) = P.Ok); Say("25"); ignored := Hears("MAIL FROM:<app@example.org>\r\n"); ASSERT(Ended(P.Corrupt)); P.Delivered(s, r); ASSERT(r.status = P.Corrupt)
+END CheckEarly;
+
+(* ---- Every answer in every state ---- *)
+
+PROCEDURE Upto(state: INTEGER);
+BEGIN
+  Begin("", "", FALSE); Write("bob@example.org", "", "x");
+  IF (state = 3) THEN Begin("", "", TRUE) ELSIF (state >= 4) & (state <= 7) THEN Begin("ann", "tidal", FALSE) END;
+  IF state > 0 THEN Say("220 a\r\n"); ASSERT(Hears(Hello)) END;
+  IF state = 2 THEN Say("500 a\r\n"); ASSERT(Hears("HELO [127.0.0.1]\r\n"))
+  ELSIF state = 3 THEN Say("250-a\r\n250 STARTTLS\r\n"); ASSERT(Hears("STARTTLS\r\n"))
+  ELSIF state = 4 THEN Say("250-a\r\n250 AUTH PLAIN\r\n"); ASSERT(Hears("AUTH PLAIN AGFubgB0aWRhbA==\r\n"))
+  ELSIF state >= 5 THEN Say("250-a\r\n250 AUTH LOGIN\r\n") END;
+  IF (state >= 5) & (state <= 7) THEN ASSERT(Hears("AUTH LOGIN\r\n")) END;
+  IF (state = 6) OR (state = 7) THEN Say("334 a\r\n"); ASSERT(Hears("YW5u\r\n")) END;
+  IF state = 7 THEN Say("334 a\r\n"); ASSERT(Hears("dGlkYWw=\r\n")) END;
+  IF (state >= 8) & (state <= 12) THEN ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")) END;
+  IF (state >= 9) & (state <= 12) THEN Say("250 a\r\n"); ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")) END;
+  IF state = 12 THEN Say("550 a\r\n"); ASSERT(Hears("RSET\r\n")) END;
+  IF (state = 10) OR (state = 11) THEN Say("250 a\r\n"); ASSERT(Hears("DATA\r\n")) END;
+  IF state = 11 THEN Say("354 a\r\n"); ASSERT(Hears(Wire(m))) END
+END Upto;
+
+(* The result of a message, for all its receivers. *)
+PROCEDURE Fate(status: INTEGER): BOOLEAN;
+BEGIN P.Delivered(s, r)
+RETURN ~P.IsDelivering(s) & (r.status = status) & (r.accepted = 0) & (r.recipients[0].status = status)
+END Fate;
+
+PROCEDURE CheckAnswers;
+VAR states: ARRAY 14 OF STRING; codes: STRING; state, k, reason: INTEGER; code: STRING; c: CHAR; delivering: BOOLEAN;
+BEGIN
+  codes := "220 235 250 334 354 421 451 550 199 600 ";
+  (* > goes on, L later, R refused, C corrupt, D denied, N not encrypted, X lost: these end the connection.
+     t and r: the message comes later or is refused, and the connection goes on. U: nobody knows. *)
+  states[0] := ">CCCCLLRCC"; states[1] := "CC>CCLL>CC"; states[2] := "CC>CCLLRCC"; states[3] := ">CCCCLNNCC"; states[4] := "C>CCCLLDCC"; states[5] := "CCC>CLLDCC"; states[6] := "CCC>CLLDCC"; states[7] := "C>CCCLLDCC";
+  states[8] := ">>>CCLtrCC"; states[9] := ">>>CCLtrCC"; states[10] := "CCCC>LtrCC"; states[11] := ">>>UULtrUU"; states[12] := ">>>XXLXXCC"; states[13] := "CCCCCLCCCC";
+  FOR state := 0 TO 13 DO FOR k := 0 TO 9 DO
+    Upto(state); delivering := P.IsDelivering(s); ASSERT(delivering = (state >= 8) & (state <= 11)); ASSERT(P.Step(s) = ORD(state # 13) * P.Waiting);
+    ASSERT(Text.Substr(codes, 4 * k, 3, code)); c := states[state][k]; Say(code + " x\r\n");
+    IF c = ">" THEN ASSERT(P.Step(s) # P.Over)
+    ELSIF (c = "t") OR (c = "r") THEN
+      IF c = "t" THEN ASSERT(Fate(P.TryLater)) ELSE ASSERT(Fate(P.Refused)) END; ASSERT(Hears("RSET\r\n")); Say("250 x\r\n"); ASSERT((P.Step(s) = P.Ready) & (P.Deliver(s, m) = P.Ok))
+    ELSE
+      CASE c OF "L": reason := P.TryLater | "R": reason := P.Refused | "D": reason := P.Denied | "N": reason := P.NotEncrypted | "X": reason := P.Lost | "C", "U": reason := P.Corrupt END;
+      ASSERT(Ended(reason)); IF c = "U" THEN ASSERT(Fate(P.DeliveryUnknown)) ELSIF delivering THEN ASSERT(Fate(reason)) END
+    END
+  END END
+END CheckAnswers;
+
+(* The connection breaks at each place. *)
+PROCEDURE CheckStops;
+VAR state, all, n, i: INTEGER; block: ARRAY 10000 OF BYTE;
+BEGIN
+  FOR state := 0 TO 13 DO Upto(state); P.Stop(s, P.Lost); ASSERT(Ended(P.Lost)); IF state = 11 THEN ASSERT(Fate(P.DeliveryUnknown)) ELSIF (state >= 8) & (state < 11) THEN ASSERT(Fate(P.Lost)) END END;
+  (* While the message goes out: only its last byte makes the difference. *)
+  Upto(10); Say("354 a\r\n"); P.Output(s, block, all); i := 0;
+  WHILE i <= all DO
+    Upto(10); Say("354 a\r\n"); P.Output(s, block, n); ASSERT(n = all); P.Sent(s, i); P.Stop(s, P.Lost); IF i < all THEN ASSERT(Fate(P.Lost)) ELSE ASSERT(Fate(P.DeliveryUnknown)) END;
+    IF i < all - 6 THEN INC(i, 50); IF i > all - 6 THEN i := all - 6 END ELSE INC(i) END
+  END;
+  (* An answer before the end of the message. *)
+  Upto(10); Say("354 a\r\n"); P.Sent(s, 5); Say("552 too big\r\n"); ASSERT(Ended(P.Refused) & Fate(P.Refused)); Upto(10); Say("354 a\r\n"); P.Sent(s, 5); Say("452 full\r\n"); ASSERT(Ended(P.TryLater) & Fate(P.TryLater));
+  Upto(10); Say("354 a\r\n"); P.Sent(s, 5); Say("250 ok\r\n"); ASSERT(Ended(P.Corrupt) & Fate(P.Corrupt));
+  Upto(10); Say("354 a\r\n250 ok\r\n"); ASSERT(Ended(P.Corrupt) & Fate(P.Corrupt));
+  (* Behind the answer that counts. *)
+  Upto(11); Say("250 ok\r\n250 more\r\n"); ASSERT(Ended(P.Corrupt)); P.Delivered(s, r); ASSERT((r.status = P.Ok) & (r.accepted = 1));
+  Upto(13); P.Stop(s, P.Lost); P.Stop(s, P.Corrupt); ASSERT(Ended(P.Lost)); Say("250 a\r\n"); ASSERT(Ended(P.Lost))
+END CheckStops;
+
+PROCEDURE CheckReceivers;
+BEGIN
+  Greeted(""); Write("bob@example.org", "eve@example.org", "x"); ASSERT(Mail.BCC(m, "joe@example.org", "") = 0); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")); Say("250 a\r\n");
+  ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("550-5.1.1 no such\r\n550 user\r\n"); ASSERT(Hears("RCPT TO:<eve@example.org>\r\n")); Say("250 a\r\n"); ASSERT(Hears("RCPT TO:<joe@example.org>\r\n")); Say("450 busy\r\n"); ASSERT(Hears("DATA\r\n")); Say("354 a\r\n"); ASSERT(Hears(Wire(m))); Say("250 taken\r\n");
+  P.Delivered(s, r); ASSERT((r.status = P.SomeRefused) & (r.count = 3) & (r.accepted = 1) & (r.code = 250) & (r.answer = "taken"));
+  ASSERT((r.recipients[0].status = P.Refused) & (r.recipients[0].code = 550) & (r.recipients[0].answer = "5.1.1 no such user") & (r.recipients[1].status = P.Ok) & (r.recipients[2].status = P.TryLater) & (r.recipients[2].answer = "busy"));
+  (* Nobody: no DATA, and one who may come later makes it worth another try. *)
+  ASSERT(P.Step(s) = P.Ready); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")); Say("250 a\r\n"); ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("550 a\r\n"); ASSERT(Hears("RCPT TO:<eve@example.org>\r\n")); Say("450 a\r\n");
+  ASSERT(Hears("RCPT TO:<joe@example.org>\r\n")); Say("550 a\r\n"); ASSERT(Hears("RSET\r\n")); P.Delivered(s, r); ASSERT((r.status = P.TryLater) & (r.accepted = 0) & (r.recipients[0].status = P.Refused) & (r.recipients[1].status = P.TryLater));
+  (* Taken and then refused as a whole. *)
+  Say("250 a\r\n"); ASSERT(P.Deliver(s, m) = P.Ok); ASSERT(Hears("MAIL FROM:<app@example.org>\r\n")); Say("250 a\r\n"); ASSERT(Hears("RCPT TO:<bob@example.org>\r\n")); Say("250 a\r\n"); ASSERT(Hears("RCPT TO:<eve@example.org>\r\n")); Say("450 a\r\n");
+  ASSERT(Hears("RCPT TO:<joe@example.org>\r\n")); Say("250 a\r\n"); ASSERT(Hears("DATA\r\n")); Say("354 a\r\n"); ASSERT(Hears(Wire(m))); Say("554 spam\r\n"); P.Delivered(s, r);
+  ASSERT((r.status = P.Refused) & (r.accepted = 0) & (r.recipients[0].status = P.Refused) & (r.recipients[1].status = P.TryLater) & (r.recipients[2].status = P.Refused));
+  (* The size is known before the first byte. *)
+  Greeted("250-SIZE 100\r\n"); ASSERT(P.Deliver(s, m) = P.TooLarge); ASSERT((P.Step(s) = P.Ready) & ~P.IsDelivering(s)); Greeted("250-SIZE\r\n"); ASSERT(P.Deliver(s, m) = P.Ok); Greeted("250-SIZE 0\r\n"); ASSERT(P.Deliver(s, m) = P.Ok);
+  Greeted("250-SIZE 99999999999999999999999999\r\n"); ASSERT(P.Deliver(s, m) = P.Ok);
+  ASSERT(Mail.Start(m, "a@example.org", "") = 0); Greeted(""); ASSERT(P.Deliver(s, m) = Mail.Missing)
+END CheckReceivers;
+
+(* ---- Answers that are none ---- *)
+
+PROCEDURE Bad(text: STRING);
+BEGIN Begin("", "", FALSE); Say(text); ASSERT(Ended(P.Corrupt))
+END Bad;
+
+PROCEDURE CheckForm;
+VAR long: STRING; code, i: INTEGER; answer: STRING;
+BEGIN
+  Bad("220 a\n"); Bad("220 a\r220 b\r\n"); Bad("220 a\r\r\n"); Bad("\r\n"); Bad("22\r\n"); Bad("22x a\r\n"); Bad(" 220 a\r\n"); Bad("220_a\r\n"); Bad("2200 a\r\n"); Bad("220-a\r\n250 b\r\n"); Bad("220-a\r\n\r\n"); Bad("\u{0}220 a\r\n"); Bad("+20 a\r\n"); Bad("220 a\r\n220 b\r\n"); Bad("999 a\r\n"); Bad("000 a\r\n");
+  (* No text is allowed. *)
+  Begin("", "", FALSE); Say("220\r\n"); ASSERT(Hears(Hello)); Say("250 \r\n"); ASSERT(P.Step(s) = P.Ready); P.LastAnswer(s, code, answer); ASSERT((code = 250) & (answer = ""));
+  (* The words can be printed safely, and there is an end to them. *)
+  Begin("", "", FALSE); Say("554 a\tb\u{1B}[2J\u{0}ü\u{7F}\r\n"); ASSERT(Ended(P.Refused)); P.LastAnswer(s, code, answer); ASSERT((code = 554) & (answer = "a?b?[2J????"));
+  ASSERT(Text.Repeat("x", P.MaxLine - 4, long)); Begin("", "", FALSE); Say("554 " + long + "\r\n"); ASSERT(Ended(P.Refused)); P.LastAnswer(s, code, answer); ASSERT(LEN(answer) = P.MaxAnswer); Bad("554 x" + long + "\r\n"); Bad("554 x" + long + long);
+  long := ""; FOR i := 1 TO P.MaxLines - 1 DO long := long + "220-a\r\n" END; Begin("", "", FALSE); Say(long + "220 a\r\n"); ASSERT(Hears(Hello)); Bad(long + "220-a\r\n220 a\r\n"); Bad(long + long)
+END CheckForm;
+
+PROCEDURE main(): INTEGER;
+VAR round: INTEGER;
+BEGIN
+  FOR round := 0 TO 3 DO
+    CASE round OF 0: cut := 1 | 1: cut := 2 | 2: cut := 7 | 3: cut := 100 END;
+    CheckWhole; CheckLogin; CheckEcho; CheckHalf; CheckCut; CheckDots; CheckEarly; CheckTLS; CheckAnswers; CheckStops; CheckReceivers; CheckForm
+  END
+RETURN 0
+END main;
+END Main.

@@ -1,0 +1,98 @@
+MODULE Main;
+(* A message that the system between client and server does not take whole. The stand-in for Net.TCP is tests/full/provider: its
+   server holds 65536 bytes and reads only what its script says. Without it this does not compile. *)
+IMPORT SMTP, Mail := SMTP.Mail, TCP := Net.TCP, IO, IO.Console, Text, Time;
+
+VAR m: Mail.Message; r: SMTP.Report; o: SMTP.Options; clock: Time.Clock; start: Time.Instant;
+
+PROCEDURE Say(text: STRING);
+BEGIN TCP.Say(Text.Encode(text))
+END Say;
+
+(* The server up to the first 50 bytes of the message. *)
+PROCEDURE Begin(timeout: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  o.timeoutMillis := timeout; TCP.Script; Say("220 a\r\n"); FOR i := 1 TO 3 DO TCP.Take; Say("250 a\r\n") END;
+  TCP.Take; Say("354 a\r\n"); TCP.Hear(50)
+END Begin;
+
+(* So many milliseconds went by on the clock of the test, and at most 100 more for all its looks at the connection. *)
+PROCEDURE Lasted(millis: INTEGER): BOOLEAN;
+VAR took: Time.Duration; same: BOOLEAN;
+BEGIN
+  ASSERT(Time.Since(clock, start, took)); same := (Time.InMilliseconds(took) >= millis) & (Time.InMilliseconds(took) <= millis + 100);
+  IF ~same THEN ASSERT(Console.PrintLine("It took " + (Text.FromInt(Time.InMilliseconds(took)) + (" ms, expected were " + Text.FromInt(millis)))) = IO.Ok) END
+RETURN same
+END Lasted;
+
+(* The end of the call, printed if it is another one. The server heard no more than those 50 bytes. *)
+PROCEDURE Ends(status, want: INTEGER): BOOLEAN;
+VAR same: BOOLEAN;
+BEGIN
+  same := (status = want) & (r.status = want) & (r.accepted = 0) & (r.recipients[0].status = want) & (TCP.Heard() = 50);
+  IF ~same THEN ASSERT(Console.PrintLine("SendWith ended with: " + SMTP.Describe(status)) = IO.Ok); ASSERT(Console.PrintLine("Expected: " + SMTP.Describe(want)) = IO.Ok) END
+RETURN same
+END Ends;
+
+(* What the server did while nobody used the connection: TCP.Arrive says when it has arrived, which nobody can say of a real one. The next
+   call sees it before a byte goes out. *)
+PROCEDURE Meanwhile(words: STRING; ends: BOOLEAN; want: INTEGER): BOOLEAN;
+VAR c: SMTP.Client; status: INTEGER; small: Mail.Message; quick: SMTP.Options;
+BEGIN
+  SMTP.Defaults(quick); ASSERT(Mail.Write(small, "app@example.org", "ann@example.org", "Tide", "low\n") = Mail.Ok);
+  TCP.Script; Say("220 a\r\n"); TCP.Take; Say("250 a\r\n"); TCP.Rest; TCP.Pause(200); IF LEN(words) > 0 THEN Say(words) END; IF ends THEN TCP.End END;
+  ASSERT(SMTP.Open(c, "127.0.0.1", quick, r) = SMTP.Ok); TCP.Arrive; status := SMTP.Deliver(c, small, r);
+  IF status # want THEN ASSERT(Console.PrintLine("Deliver ended with: " + SMTP.Describe(status)) = IO.Ok)
+  ELSE
+    ASSERT((r.status = want) & (r.accepted = 0)); ASSERT(LEN(TCP.Got()) = 0); (* nothing went out *)
+    IF (LEN(words) > 0) & ~Text.EndsWith(words, "\r\n") THEN ASSERT((r.answer = "") & (r.code = 421 * ORD(want = SMTP.TryLater))) END;   (* words that are not whole are not told *)
+    ASSERT(SMTP.Deliver(c, small, r) = SMTP.Closed); (* closed then *) SMTP.Close(c); ASSERT(LEN(TCP.Got()) = 0)
+  END
+RETURN status = want
+END Meanwhile;
+
+PROCEDURE main(): INTEGER;
+CONST Step = 11000;
+VAR long: STRING; data: BYTES; i, status: INTEGER;
+
+  (* It takes a few bytes of the message every 400 ms, and then the rest. *)
+  PROCEDURE Trickle(piece: INTEGER);
+  VAR i: INTEGER;
+  BEGIN
+    Begin(2000); FOR i := 1 TO 15 DO TCP.Hear(piece); TCP.Pause(400) END; TCP.Hear(LEN(data) + 3 - 50 - 15 * piece); Say("250 a\r\n"); TCP.Take; TCP.Hang;
+    Time.Now(clock, start); status := SMTP.SendWith("127.0.0.1", m, o, r)
+  END Trickle;
+BEGIN
+  ASSERT(TCP.StandInOfThisTest);
+  ASSERT(Meanwhile("250 ok\r\n", FALSE, SMTP.Corrupt)); (* an answer to nothing *)
+  ASSERT(Meanwhile("421 idle\r\n", TRUE, SMTP.TryLater)); ASSERT(Meanwhile("421 idle\r\n", FALSE, SMTP.TryLater)); ASSERT(Meanwhile("", TRUE, SMTP.Lost));
+  ASSERT(Meanwhile("421 id", FALSE, SMTP.TryLater)); (* half a goodbye *) ASSERT(Meanwhile("421 id", TRUE, SMTP.TryLater)); ASSERT(Meanwhile("250 o", FALSE, SMTP.Corrupt));
+  ASSERT(Text.Repeat("0123456789\n", 17000, long)); ASSERT(Mail.Write(m, "app@example.org", "ann@example.org", "Tide", long) = Mail.Ok);
+  SMTP.Defaults(o);
+  (* The system refuses to wait for the connection. The server is not to blame. *)
+  Begin(2000); TCP.Refuse; ASSERT(SMTP.SendWith("127.0.0.1", m, o, r) = SMTP.NoMemory); ASSERT((r.status = SMTP.NoMemory) & (LEN(TCP.Got()) = 0));
+  (* It hangs up. *)
+  Begin(2000); TCP.Hang; ASSERT(Ends(SMTP.SendWith("127.0.0.1", m, o, r), SMTP.Lost));
+  (* It reads no more. What moved at the beginning does not count again. After 3 seconds it hangs up, so that a client that
+     forgets that ends with Lost. *)
+  Begin(300); TCP.Pause(3000); TCP.Hang; ASSERT(Ends(SMTP.SendWith("127.0.0.1", m, o, r), SMTP.TimedOut)); (* what moved before does not count *)
+  (* It refuses the message before its end and reads no more. *)
+  Begin(2000); Say("552 too big\r\n"); ASSERT(Ends(SMTP.SendWith("127.0.0.1", m, o, r), SMTP.Refused)); (* what it says meanwhile *) ASSERT((r.code = 552) & (r.answer = "too big"));
+  (* The same, but it hangs up at once, so the client finds that it cannot write any more before it has read why. *)
+  Begin(2000); Say("552 too big\r\n"); TCP.Hang; ASSERT(Ends(SMTP.SendWith("127.0.0.1", m, o, r), SMTP.Refused)); (* the reason is still there *) ASSERT((r.code = 552) & (r.answer = "too big"));
+  (* It takes ten pieces of the message, each with a pause of 300 ms, and then the rest at once. When the pauses end, the client still
+     has more than the system takes. It is slow, but it moves, so timeoutMillis is not the end. After its text the message has the
+     three bytes of its end. *)
+  ASSERT(Mail.Format(m, data) = Mail.Ok);
+  Begin(2000); FOR i := 1 TO 10 DO TCP.Hear(Step); TCP.Pause(300) END; TCP.Hear(LEN(data) + 3 - 50 - 10 * Step); Say("250 a\r\n"); TCP.Take; TCP.Hang;
+  Time.Now(clock, start); status := SMTP.SendWith("127.0.0.1", m, o, r);
+  IF status # SMTP.Ok THEN ASSERT(Console.PrintLine("SendWith ended with: " + SMTP.Describe(status)) = IO.Ok) END;
+  ASSERT((status = SMTP.Ok) & (r.accepted = 1)); ASSERT(Lasted(3000));
+  (* At 1500 bytes a second the message goes on, since leastRate is 1024. At 500 it is given up at the end of the second period; in the first
+     one the system took much at once. *)
+  Trickle(600); ASSERT(status = SMTP.Ok); (* fast enough *) ASSERT(Lasted(6000));
+  Trickle(200); ASSERT(status = SMTP.TimedOut); (* too slow *) ASSERT((r.accepted = 0) & (r.recipients[0].status = SMTP.TimedOut)); ASSERT(Lasted(4000))
+RETURN 0
+END main;
+END Main.

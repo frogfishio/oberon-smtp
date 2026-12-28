@@ -1,0 +1,25 @@
+MODULE Main;
+(* A message on a system whose clock and random numbers the test decides. It is compared byte for byte. *)
+IMPORT Mail := SMTP.Mail, Entropy := Crypto.Internal.Entropy, Time, Text;
+
+PROCEDURE main(): INTEGER;
+VAR m: Mail.Message; data: BYTES; text, key, mixed, other, expected: STRING; at: INTEGER;
+BEGIN
+  (* Without a clock or without random numbers there is no message. *)
+  ASSERT(Mail.Start(m, "ann@example.org", "") = Mail.NoClock); ASSERT(Mail.Text(m, "") = Mail.Missing);
+  Time.Set(880127706123456789); Entropy.Break(TRUE); ASSERT(Mail.Start(m, "ann@example.org", "") = Mail.NoRandom); ASSERT(Mail.Text(m, "") = Mail.Missing); ASSERT(Mail.Write(m, "a@example.org", "b@example.org", "", "") = Mail.NoRandom);
+  Entropy.Break(FALSE);
+  ASSERT(Mail.Start(m, "ann@example.org", "Ann") = Mail.Ok); ASSERT(Mail.To(m, "bob@example.org", "Büro") = Mail.Ok); ASSERT(Mail.Subject(m, "Tide") = Mail.Ok);
+  ASSERT(Mail.Text(m, "ü\n.\n") = Mail.Ok); ASSERT(Mail.HTML(m, "<p>") = Mail.Ok); ASSERT(Mail.Attach(m, "ü.txt", "text/plain", BYTES("\n.\n"::bytes)) = Mail.Ok); ASSERT(Mail.Header(m, "X-Tide", "low") = Mail.Ok);
+  ASSERT(Mail.Format(m, data) = Mail.Ok); ASSERT(Text.Decode(data, text, at) = 0);
+  (* The random bytes are 0F 1E 2D and so on, and Format of a copy gives the same. *)
+  key := "apbocndmelfkgjhiihjgkflemdncobpa"; mixed := "=_m_" + key; other := "=_a_" + key;
+  expected := "Date: Fri, 21 Nov 1997 15:55:06 +0000\r\nFrom: Ann <ann@example.org>\r\nTo: =?UTF-8?B?QsO8cm8=?= <bob@example.org>\r\nSubject: Tide\r\nMessage-ID: <" + key + "@example.org>\r\nX-Tide: low\r\nMIME-Version: 1.0\r\n";
+  expected := expected + "Content-Type: multipart/mixed;\r\n boundary=\"" + mixed + "\"\r\n\r\n--" + mixed + "\r\nContent-Type: multipart/alternative;\r\n boundary=\"" + other + "\"\r\n\r\n--" + other + "\r\n";
+  expected := expected + "Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=C3=BC\r\n.\r\n\r\n--" + other + "\r\n";
+  expected := expected + "Content-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<p>\r\n--" + other + "--\r\n\r\n--" + mixed + "\r\n";
+  expected := expected + "Content-Type: text/plain\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename*=UTF-8''%C3%BC.txt\r\n\r\nCi4K\r\n--" + mixed + "--\r\n";
+  ASSERT(text = expected)
+RETURN 0
+END main;
+END Main.

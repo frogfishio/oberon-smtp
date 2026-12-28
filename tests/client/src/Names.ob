@@ -1,0 +1,66 @@
+MODULE Names;
+(* A name server on 127.0.0.1 for the scripted server's process. It answers whatever
+   name it is asked for with the addresses in the script. Plain bytes, as RFC 1035 and
+   RFC 3596 have them, with nothing of @oberon/dns. *)
+IMPORT Wire, UDP := Net.UDP, IP := Net.IP, IO, Bytes, M := Bytes.Managed, Text;
+
+CONST Patience = 10000; A = 1; AAAA = 28;
+
+VAR socket: UDP.Socket; peer: IP.Endpoint;
+
+PROCEDURE Open*(VAR port: INTEGER);
+VAR here: IP.Endpoint;
+BEGIN Wire.Local(0, here); ASSERT(UDP.Bind(socket, here) = IO.Ok); ASSERT(UDP.Port(socket, port) = IO.Ok)
+END Open;
+
+PROCEDURE Shut*;
+BEGIN ASSERT(UDP.Close(socket) = IO.Ok)
+END Shut;
+
+PROCEDURE Take(VAR query: ARRAY OF BYTE; VAR n: INTEGER): BOOLEAN;
+VAR code: INTEGER;
+BEGIN code := UDP.ReceiveFrom(socket, query, 0, LEN(query), peer, n); ASSERT((code = IO.Ok) OR (code = IO.WouldBlock))
+RETURN code = IO.Ok
+END Take;
+
+(* How many questions wait. They are dropped. *)
+PROCEDURE Waiting*(): INTEGER;
+VAR query: ARRAY 600 OF BYTE; n, count: INTEGER;
+BEGIN WHILE Take(query, n) DO INC(count) END
+RETURN count
+END Waiting;
+
+PROCEDURE Put(VAR data: ARRAY OF BYTE; VAR n: INTEGER; value, size: INTEGER);
+VAR i: INTEGER;
+BEGIN FOR i := size - 1 TO 0 BY -1 DO data[n] := ASR(value, 8 * i) MOD 256; INC(n) END
+END Put;
+
+(* list has addresses with spaces between. -6 stands for silence about that family,
+   and ! for a name that does not exist. *)
+PROCEDURE Answer*(list: STRING);
+VAR data: ARRAY 600 OF BYTE; n, type, waits, count, i: INTEGER; rest, item, more: STRING; address: IP.Address; o: IP.Octets; four, six, silent: BOOLEAN;
+BEGIN
+  WHILE ~(four & six) DO
+    WHILE ~Take(data, n) DO Wire.Sleep(1); INC(waits); ASSERT(waits < Patience) END;
+    type := data[n - 4] * 256 + data[n - 3]; ASSERT((type = A) OR (type = AAAA)); ASSERT((data[2] = 1) & (data[5] = 1));
+    silent := FALSE; count := 0; rest := list;
+    WHILE LEN(rest) > 0 DO
+      IF ~Text.Cut(rest, " ", item, more) THEN item := rest; more := "" END;
+      rest := more;
+      IF item = "!" THEN data[3] := 83H
+      ELSIF item = "-6" THEN silent := silent OR (type = AAAA)
+      ELSE
+        ASSERT(IP.Parse(item, address));
+        IF (IP.Family(address) = IP.IPv4) = (type = A) THEN
+          IP.ToOctets(address, o); INC(count); Put(data, n, 0C00CH, 2); Put(data, n, type, 2); Put(data, n, 1, 2); Put(data, n, 60, 4);
+          IF type = A THEN Put(data, n, 4, 2) ELSE Put(data, n, 16, 2) END;
+          FOR i := 0 TO 3 + 12 * ORD(type = AAAA) DO data[n] := o[i]; INC(n) END
+        END
+      END
+    END;
+    data[2] := 81H; IF data[3] # 83H THEN data[3] := 80H END; data[7] := count;
+    IF ~silent THEN ASSERT(UDP.SendTo(socket, peer, data, 0, n) = IO.Ok) END;
+    IF type = A THEN four := TRUE ELSE six := TRUE END
+  END
+END Answer;
+END Names.

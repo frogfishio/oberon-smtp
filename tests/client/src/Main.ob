@@ -1,0 +1,13 @@
+MODULE Main;
+(* SMTP against a scripted server on this computer, which is this program started a second time. *)
+IMPORT Peer, Wire, Relay, Calls, Broken, Process, Text;
+
+PROCEDURE main(): INTEGER;
+VAR arg: STRING; port, at, code: INTEGER;
+BEGIN
+  IF Process.ArgumentCount() = 1 THEN ASSERT(Process.Argument(0, arg) = Process.Ok); ASSERT(Text.ParseInt(arg, port, at) = 0); Peer.Serve(port)
+  ELSIF ~Wire.Fits() THEN code := 3   (* neither passed nor failed *)
+  ELSE Peer.Start; Relay.Settings; Calls.Run; Broken.Run; Peer.Stop END
+RETURN code
+END main;
+END Main.

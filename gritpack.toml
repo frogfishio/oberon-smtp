@@ -1,0 +1,19 @@
+[package]
+name = "@oberon/smtp"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Build an e-mail with text, HTML and attachments as a plain value, and hand it to a mail server."
+keywords = ["oberon", "oberon-07z", "smtp", "e-mail", "mail", "mime"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "CHANGELOG.md", "LIMITS.md", "LICENSE"]
+
+[dependencies]
+"@oberon/crypto" = "^1.0.0"
+"@oberon/dns" = "^1.0.0"
+"@oberon/encoding" = "^1.0.1"
+"@oberon/mime" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"
+"@oberon/tls" = "^1.0.0"

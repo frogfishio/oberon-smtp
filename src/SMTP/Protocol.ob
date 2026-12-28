@@ -1,0 +1,609 @@
+(** The conversation with a mail server, without a connection: bytes in, bytes out. SMTP moves them over TCP or TLS. Nothing here waits, and nothing here looks at an address.
+
+   Write what Output gives and say so with Sent. Hand in what arrives with Feed. Step says what comes next. The server
+   may speak only when it was asked: anything that arrives earlier or later ends the conversation as Corrupt, so that no
+   answer is ever taken for that of another command. *)
+MODULE SMTP.Protocol;
+IMPORT SYSTEM, H := SMTP.Header, Mail := SMTP.Mail, B64 := Encoding.Base64, Bytes, M := Bytes.Managed, Text;
+
+CONST
+  (** Done, or all is well so far. *)
+  Ok* = 0;
+  (** A control character in the setup, or a helloName that is no domain. *)
+  Syntax* = 1;
+  (** The server wants a login that this library does not know. *)
+  Unsupported* = 2;
+  (** A name or a password over its limit, or the message is over the size that the server names. *)
+  TooLarge* = 3;
+  (** The server took the message, but not for every receiver. *)
+  SomeRefused* = 8;
+  (** The server took nothing, and trying again will not help. *)
+  Refused* = 9;
+  (** The server took nothing now, and another time it may. *)
+  TryLater* = 10;
+  (** The conversation ended after the whole message was sent and before the answer to it. It may arrive or not. *)
+  DeliveryUnknown* = 11;
+  (** The user or the password is wrong. *)
+  Denied* = 12;
+  (** The server offers no TLS, or does not begin it. Nothing but the greeting was said. *)
+  NotEncrypted* = 13;
+  (** The connection ended before the whole message was sent. *)
+  Lost* = 17;
+  (** The server does not speak SMTP, or it spoke when it was not asked. *)
+  Corrupt* = 18;
+  (** This call is not possible now. See Step. *)
+  InvalidState* = 21;
+
+  (* What Step gives. *)
+  (** From Step: nothing is going on. Call Deliver or Quit. *)
+  Ready* = 0;
+  (** From Step: Output has bytes to send. *)
+  Sending* = 1;
+  (** From Step: an answer of the server is missing. Give what arrives to Feed. *)
+  Waiting* = 2;
+  (** From Step: the server waits for TLS. Make it, then call Secured. *)
+  Upgrading* = 3;
+  (** From Step: the conversation has ended. Failure says why. *)
+  Over* = 4;
+  (** The most bytes in one line of an answer. RFC 5321 asks for 512. *)
+  MaxLine* = 2000;   (* LIMITS.md#answers *)
+  (** The most lines in one answer. *)
+  MaxLines* = 100;   (* LIMITS.md#answers *)
+  (** The most characters that are kept of an answer. *)
+  MaxAnswer* = 500;   (* LIMITS.md#answers *)
+  (** The most bytes in a user or in a password. *)
+  MaxLogin* = 255;   (* LIMITS.md#fixed-by-the-standard *)
+
+  OutSize = 8192;   (* LIMITS.md#pieces *)
+  Trace = 4; Slots = 4096; Crowd = 16;   (* LIMITS.md#coded-login *)
+
+  (* Which answer is awaited. *)
+  Greeting = 0;
+  Ehlo = 1;
+  Helo = 2;
+  StartTLS = 3;
+  Plain = 4;
+  LoginStart = 5;
+  LoginUser = 6;
+  LoginPassword = 7;
+  MailFrom = 8;
+  RcptTo = 9;
+  Data = 10;
+  Content = 11;
+  Reset = 12;
+  Quitting = 13;
+  Idle = 14;
+
+TYPE
+  (** How to begin. helloName: a domain, or an address in brackets such as [127.0.0.1]. user and password: no login if
+      user is empty. isProtected: the bytes go through TLS already. startTLS: ask for TLS before anything else, and go
+      on only with it. *)
+  Setup* = RECORD
+    helloName*: STRING;          (* a domain, or an address in brackets such as [127.0.0.1] *)
+    user*, password*: STRING;    (* no login if user is empty *)
+    isProtected*: BOOLEAN;       (* the bytes already go through TLS *)
+    startTLS*: BOOLEAN           (* ask for TLS before anything else, and go on only with it *)
+  END;
+
+  (** What became of one receiver. status is Ok, Refused, TryLater, DeliveryUnknown or Lost. code and answer are the
+      server's words about it, 0 and "" if it said nothing. *)
+  Outcome* = RECORD address*: STRING; status*, code*: INTEGER; answer*: STRING END;
+  (** What became of a message. recipients holds count of them, and accepted counts those that the server took. code and
+      answer are the last words of the server. reason is only filled in by SMTP: why the connection could not be
+      protected. *)
+  Result* = RECORD
+    status*, count*, accepted*, code*: INTEGER; answer*: STRING;
+    reason*: STRING;             (* why the connection could not be protected, in one sentence. SMTP fills it in *)
+    recipients*: ARRAY Mail.MaxRecipients OF Outcome
+  END;
+
+  (** One conversation. It holds everything, so a copy is another conversation from the same point. Nothing in it needs
+      to be released. *)
+  Session* = RECORD
+    awaited, failure: INTEGER; over, upgrading, isProtected, startTLS: BOOLEAN;
+    revealed: BOOLEAN;                  (* the password has gone out *)
+    hello: STRING;
+    user, password: ARRAY MaxLogin + 1 OF BYTE; userSize, passwordSize: INTEGER;     (* wiped when the conversation is over *)
+    (* what the server offers *)
+    offersTLS, offersPlain, offersLogin, offersSize: BOOLEAN; maxSize: INTEGER;
+    (* what is to be sent *)
+    out: ARRAY OutSize OF BYTE; outAt, outSize: INTEGER;
+    content: BYTES; contentAt: INTEGER; lineStart: BOOLEAN;
+    (* the answer that is coming in *)
+    line: ARRAY MaxLine OF BYTE; lineSize, lines, code: INTEGER; afterCR: BOOLEAN;
+    words: ARRAY MaxAnswer OF BYTE; wordsSize: INTEGER;
+    (* the message *)
+    result: Result; asked: INTEGER; delivering: BOOLEAN
+  END;
+
+  (* The runs of Trace bytes in the words of the server. first and next are 1 more than a place in runs. *)
+  Runs = RECORD runs, next: ARRAY MaxAnswer OF INTEGER; first: ARRAY Slots OF INTEGER; used: INTEGER; crowded: BOOLEAN END;
+
+(* ---- Sending ---- *)
+
+PROCEDURE Put(VAR s: Session; text: STRING);
+VAR i: INTEGER;
+BEGIN FOR i := 0 TO LEN(text) - 1 DO s.out[s.outSize] := ORD(text[i]); INC(s.outSize) END
+END Put;
+
+(* One command. Every text in it was checked where it came in: it is ASCII without control characters. *)
+PROCEDURE Command(VAR s: Session; text: STRING; awaited: INTEGER);
+BEGIN s.outAt := 0; s.outSize := 0; Put(s, text); Put(s, "\r\n"); s.awaited := awaited
+END Command;
+
+PROCEDURE Secret(VAR s: Session; VAR data: ARRAY OF BYTE; size: INTEGER);
+VAR coded: ARRAY 700 OF BYTE; used, i: INTEGER; part: Bytes.Range;   (* LIMITS.md#coded-login *)
+BEGIN
+  part.count := size; ASSERT(B64.Encode(data, part, coded, used) = 0);
+  FOR i := 0 TO used - 1 DO s.out[s.outSize] := coded[i]; INC(s.outSize) END;
+  Put(s, "\r\n"); SYSTEM.WIPE(coded)
+END Secret;
+
+(* More of the message, with a second dot before a line that starts with one, and at last the line with only a dot. *)
+PROCEDURE Refill(VAR s: Session);
+VAR b: INTEGER;
+BEGIN
+  s.outAt := 0; s.outSize := 0;
+  WHILE (s.contentAt < LEN(s.content)) & (s.outSize < OutSize - 5) DO
+    b := s.content[s.contentAt]; INC(s.contentAt);
+    IF s.lineStart & (b = 46) THEN s.out[s.outSize] := 46; INC(s.outSize) END;
+    s.out[s.outSize] := b; INC(s.outSize); s.lineStart := b = 10
+  END;
+  (* Format ends with a line end. *)
+  IF s.contentAt = LEN(s.content) THEN Put(s, ".\r\n"); INC(s.contentAt) END
+END Refill;
+
+(* All is sent, down to the last byte. *)
+PROCEDURE AllSent(s: Session): BOOLEAN;
+RETURN (s.outAt = s.outSize) & ((s.awaited # Content) OR (s.contentAt > LEN(s.content)))
+END AllSent;
+
+(* ---- The end ---- *)
+
+PROCEDURE Forget(VAR s: Session);
+VAR blank: BYTES;
+BEGIN SYSTEM.WIPE(s.user); SYSTEM.WIPE(s.password); SYSTEM.WIPE(s.out); s.outAt := 0; s.outSize := 0; s.content := blank; s.contentAt := 1
+END Forget;
+
+PROCEDURE Settle(VAR s: Session; status: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  IF s.delivering THEN
+    s.result.status := status; s.delivering := FALSE;
+    FOR i := 0 TO s.result.count - 1 DO
+      (* Those that the server accepted share the fate of the message; those not asked for too. *)
+      IF s.result.recipients[i].status = Ok THEN s.result.recipients[i].status := status END
+    END;
+    s.result.accepted := 0
+  END
+END Settle;
+
+PROCEDURE Finish(VAR s: Session; reason: INTEGER);
+BEGIN
+  IF ~s.over THEN
+    (* From the last byte of the message until its answer is read, the server may have taken it. *)
+    IF (s.awaited = Content) & AllSent(s) THEN Settle(s, DeliveryUnknown) ELSE Settle(s, reason) END;
+    s.over := TRUE; s.failure := reason; Forget(s)
+  END
+END Finish;
+
+(** The connection has ended or broke, or the time is over. *)
+PROCEDURE Stop*(VAR s: Session; reason: INTEGER);
+BEGIN Finish(s, reason)
+END Stop;
+
+(* ---- The start of a conversation ---- *)
+
+PROCEDURE CheckHello(name: STRING): INTEGER;
+VAR status, i: INTEGER;
+BEGIN
+  status := Syntax;
+  IF LEN(name) > 255 THEN status := TooLarge   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF Text.StartsWith(name, "[") & Text.EndsWith(name, "]") & (LEN(name) > 2) THEN   (* LIMITS.md#fixed-by-the-standard *)
+    status := Ok; FOR i := 1 TO LEN(name) - 2 DO IF ~((name[i] >= "0") & (name[i] <= ":") OR (name[i] >= "A") & (name[i] <= "Z") OR (name[i] >= "a") & (name[i] <= "z") OR (name[i] = ".")) THEN status := Syntax END END   (* LIMITS.md#fixed-by-the-standard *)
+  ELSIF H.IsDomain(name, 0) THEN status := Ok END
+RETURN status
+END CheckHello;
+
+(* 1 to MaxLogin bytes, without NUL. *)
+PROCEDURE Keep(text: STRING; VAR kept: ARRAY OF BYTE; VAR size: INTEGER): INTEGER;
+VAR data: BYTES; status, i: INTEGER;
+BEGIN
+  data := Text.Encode(text); status := Ok;
+  IF LEN(data) > MaxLogin THEN status := TooLarge ELSIF LEN(data) = 0 THEN status := Syntax
+  ELSE size := LEN(data); FOR i := 0 TO size - 1 DO kept[i] := data[i]; IF kept[i] = 0 THEN status := Syntax END END END
+RETURN status
+END Keep;
+
+(** A new conversation over a new connection. The server speaks first. The copies of the user and the password in s are
+   wiped when the conversation is over: until then they are needed to keep them out of LastAnswer and Delivered, should
+   the server repeat them. The two STRINGs in setup cannot be wiped. *)
+PROCEDURE Open*(VAR s: Session; setup: Setup): INTEGER;
+VAR status: INTEGER; fresh: Session;
+BEGIN
+  status := CheckHello(setup.helloName);
+  IF (status = Ok) & (LEN(setup.user) > 0) THEN
+    status := Keep(setup.user, fresh.user, fresh.userSize); IF status = Ok THEN status := Keep(setup.password, fresh.password, fresh.passwordSize) END
+  ELSIF (status = Ok) & (LEN(setup.password) > 0) THEN status := Syntax END;
+  IF status = Ok THEN
+    fresh.hello := setup.helloName; fresh.isProtected := setup.isProtected; fresh.startTLS := setup.startTLS & ~setup.isProtected;
+    fresh.awaited := Greeting; fresh.contentAt := 1; s := fresh
+  END;
+  SYSTEM.WIPE(fresh.user); SYSTEM.WIPE(fresh.password)
+RETURN status
+END Open;
+
+(* ---- Reading an answer ---- *)
+
+(* The server's words are foreign. Only printable ASCII is kept, everything else becomes a question mark. *)
+PROCEDURE Note(VAR s: Session);
+VAR i, b: INTEGER;
+BEGIN
+  IF (s.wordsSize > 0) & (s.wordsSize < MaxAnswer) & (s.lineSize > 4) THEN s.words[s.wordsSize] := 32; INC(s.wordsSize) END;   (* LIMITS.md#fixed-by-the-standard *)
+  FOR i := 4 TO s.lineSize - 1 DO
+    b := s.line[i]; IF (b < 32) OR (b > 126) THEN b := 63 END;
+    IF s.wordsSize < MaxAnswer THEN s.words[s.wordsSize] := b; INC(s.wordsSize) END
+  END
+END Note;
+
+(* Words that were cut could end in the first characters of the password, too few for Hush. Of the password itself that is one less than
+   Trace. Of its Base64 behind the user it is one more, since the character before holds the first bits of it; and a password too short for
+   Trace is only recognized there when all of it has come. *)
+PROCEDURE Answered(s: Session): STRING;
+VAR text: STRING; part: Bytes.Range; at: INTEGER;
+BEGIN part.count := s.wordsSize; IF s.revealed & (s.wordsSize = MaxAnswer) THEN DEC(part.count, Trace) END; ASSERT(Text.DecodeField(s.words, part, text, at) = 0)
+RETURN text
+END Answered;
+
+(* What PLAIN sends, RFC 4616: NUL, the user, NUL, the password. *)
+PROCEDURE Join(s: Session; VAR both: ARRAY OF BYTE; VAR size: INTEGER);
+VAR i: INTEGER;
+BEGIN
+  both[0] := 0; both[1 + s.userSize] := 0; size := s.userSize + s.passwordSize + 2;
+  FOR i := 0 TO s.userSize - 1 DO both[1 + i] := s.user[i] END; FOR i := 0 TO s.passwordSize - 1 DO both[2 + s.userSize + i] := s.password[i] END
+END Join;
+
+(* The word of an EHLO line that starts at i, in upper case. *)
+PROCEDURE Word(s: Session; VAR i: INTEGER): STRING;
+VAR w: STRING; b: INTEGER;
+BEGIN
+  WHILE (i < s.lineSize) & (s.line[i] = 32) DO INC(i) END;
+  WHILE (i < s.lineSize) & (s.line[i] # 32) & (LEN(w) < 20) DO   (* LIMITS.md#offers *)
+    b := s.line[i]; IF (b < 33) OR (b > 126) THEN b := 63 END; w := w + STR(CHR(b)); INC(i)
+  END;
+  WHILE (i < s.lineSize) & (s.line[i] # 32) DO INC(i) END
+RETURN Text.UpperASCII(w)
+END Word;
+
+(* One line of the answer to EHLO after the first. What this module does not use is passed over. *)
+PROCEDURE Offer(VAR s: Session);
+VAR i, n: INTEGER; w: STRING;
+BEGIN
+  i := 4; w := Word(s, i);
+  IF w = "STARTTLS" THEN s.offersTLS := TRUE
+  ELSIF w = "AUTH" THEN WHILE i < s.lineSize DO w := Word(s, i); IF w = "PLAIN" THEN s.offersPlain := TRUE ELSIF w = "LOGIN" THEN s.offersLogin := TRUE END END
+  ELSIF w = "SIZE" THEN
+    WHILE (i < s.lineSize) & (s.line[i] = 32) DO INC(i) END;
+    WHILE (i < s.lineSize) & (s.line[i] >= 48) & (s.line[i] <= 57) & (n < 1000000000000000) DO n := 10 * n + s.line[i] - 48; INC(i) END;   (* LIMITS.md#offers *)
+    s.offersSize := TRUE; s.maxSize := n
+  END
+END Offer;
+
+(* Everything that is compared with the password is a question mark where it cannot be printed, as in the words. *)
+PROCEDURE Shown(b: INTEGER): INTEGER;
+VAR shown: INTEGER;
+BEGIN shown := b; IF (b < 32) OR (b > 126) THEN shown := 63 END
+RETURN shown
+END Shown;
+
+(* Whether the words of the server hold the first size bytes of mark, all of them. *)
+PROCEDURE Holds(VAR s: Session; VAR mark: ARRAY OF BYTE; size: INTEGER): BOOLEAN;
+VAR i, k: INTEGER; found: BOOLEAN;
+BEGIN
+  WHILE ~found & (i <= s.wordsSize - size) DO
+    k := 0; WHILE (k < size) & (s.words[i + k] = Shown(mark[k])) DO INC(k) END;
+    found := k = size; INC(i)
+  END
+RETURN found
+END Holds;
+
+(* The size without the = at the end of Base64, which a server may leave out. *)
+PROCEDURE Bare(VAR coded: ARRAY OF BYTE; size: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := size; WHILE (n > 0) & (coded[n - 1] = 61) DO DEC(n) END
+RETURN n
+END Bare;
+
+PROCEDURE Slot(run: INTEGER): INTEGER;
+RETURN run * 1103515245 DIV 100000000H MOD Slots   (* any large odd number spreads them *)
+END Slot;
+
+(* links: how many other runs share the slot, if this one is not there. *)
+PROCEDURE Listed(VAR t: Runs; run: INTEGER; VAR links: INTEGER): BOOLEAN;
+VAR place: INTEGER;
+BEGIN
+  links := 0; place := t.first[Slot(run)];
+  WHILE (place > 0) & (t.runs[place - 1] # run) DO place := t.next[place - 1]; INC(links) END
+RETURN place > 0
+END Listed;
+
+(* All runs of Trace bytes in the words from start on. With them in a table each form of the password is passed over once. *)
+PROCEDURE Collect(VAR s: Session; start: INTEGER; VAR t: Runs);
+VAR i, run, links: INTEGER;
+BEGIN
+  FOR i := start TO s.wordsSize - 1 DO
+    run := run MOD 1000000H * 256 + s.words[i];
+    IF (i - start >= Trace - 1) & ~Listed(t, run, links) THEN
+      t.crowded := t.crowded OR (links = Crowd);
+      IF ~t.crowded THEN t.runs[t.used] := run; t.next[t.used] := t.first[Slot(run)]; INC(t.used); t.first[Slot(run)] := t.used END
+    END
+  END
+END Collect;
+
+(* Whether one of the runs is in the size bytes of mark from start on. *)
+PROCEDURE Passes(VAR t: Runs; VAR mark: ARRAY OF BYTE; start, size: INTEGER): BOOLEAN;
+VAR i, run, links: INTEGER; found: BOOLEAN;
+BEGIN
+  WHILE (i < size) & ~found DO run := run MOD 1000000H * 256 + Shown(mark[start + i]); INC(i); found := (i >= Trace) & Listed(t, run, links) END
+RETURN found
+END Passes;
+
+(* The same for the Base64 form of the password behind some other bytes, as in AUTH PLAIN. Only the characters that
+   the password alone decides count. *)
+PROCEDURE PassesCoded(VAR s: Session; VAR t: Runs; before: INTEGER): BOOLEAN;
+VAR data: ARRAY MaxLogin + 2 OF BYTE; coded: ARRAY 700 OF BYTE; used, skip, i: INTEGER; part: Bytes.Range; found: BOOLEAN;   (* LIMITS.md#coded-login *)
+BEGIN
+  FOR i := 0 TO s.passwordSize - 1 DO data[before + i] := s.password[i] END;
+  part.count := before + s.passwordSize; ASSERT(B64.Encode(data, part, coded, used) = 0);
+  skip := (8 * before + 5) DIV 6; found := Passes(t, coded, skip, 8 * part.count DIV 6 - skip);   (* LIMITS.md#coded-login *)
+  SYSTEM.WIPE(data); SYSTEM.WIPE(coded)
+RETURN found
+END PassesCoded;
+
+(* A server that repeats what it was told would put the password into a report, or into a log. Its words are kept only
+   if Trace characters in a row of the password are not in them, nor of its Base64 form, nor a shorter one whole. What stood in the
+   words before the byte old was looked at with the line before. Answered takes care of the end of words that were cut.
+   Called only when the password has gone out. The time of a comparison depends on the password, and a server that was
+   never sent one must not learn anything about it. *)
+PROCEDURE Hush(VAR s: Session; old: INTEGER);
+VAR both: ARRAY 2 * MaxLogin + 2 OF BYTE; coded: ARRAY 700 OF BYTE; used, size, start: INTEGER; part: Bytes.Range; told: BOOLEAN; t: Runs;   (* LIMITS.md#coded-login *)
+BEGIN
+  start := old - (Trace - 1); IF start < 0 THEN start := 0 END; Collect(s, start, t);
+  told := t.crowded;
+  IF s.passwordSize < Trace THEN told := told OR Holds(s, s.password, s.passwordSize) ELSE told := told OR Passes(t, s.password, 0, s.passwordSize) END;
+  told := told OR PassesCoded(s, t, 0) OR PassesCoded(s, t, 1) OR PassesCoded(s, t, 2);
+  part.count := s.passwordSize; ASSERT(B64.Encode(s.password, part, coded, used) = 0); told := told OR Holds(s, coded, Bare(coded, used));
+  Join(s, both, size); part.count := size; ASSERT(B64.Encode(both, part, coded, used) = 0); told := told OR Holds(s, coded, Bare(coded, used));
+  SYSTEM.WIPE(both); SYSTEM.WIPE(coded); IF told THEN SYSTEM.WIPE(s.words); s.wordsSize := 0 END
+END Hush;
+
+(* ---- What follows an answer ---- *)
+
+PROCEDURE Greet(VAR s: Session);
+BEGIN
+  s.offersTLS := FALSE; s.offersPlain := FALSE; s.offersLogin := FALSE; s.offersSize := FALSE; s.maxSize := 0;
+  Command(s, "EHLO " + s.hello, Ehlo)
+END Greet;
+
+PROCEDURE LoggedIn(VAR s: Session);
+BEGIN s.awaited := Idle
+END LoggedIn;
+
+(* The server is known. TLS comes first, then the login. *)
+PROCEDURE Known(VAR s: Session);
+VAR both: ARRAY 2 * MaxLogin + 2 OF BYTE; size: INTEGER;   (* LIMITS.md#coded-login *)
+BEGIN
+  IF s.startTLS THEN IF s.offersTLS THEN Command(s, "STARTTLS", StartTLS) ELSE Finish(s, NotEncrypted) END
+  ELSIF s.userSize = 0 THEN LoggedIn(s)
+  ELSIF s.offersPlain THEN
+    s.outAt := 0; s.outSize := 0; Put(s, "AUTH PLAIN "); s.awaited := Plain; s.revealed := TRUE;
+    Join(s, both, size); Secret(s, both, size); SYSTEM.WIPE(both)
+  ELSIF s.offersLogin THEN Command(s, "AUTH LOGIN", LoginStart)
+  ELSE Finish(s, Unsupported) END
+END Known;
+
+(** The transport is TLS now. All that the server said before is forgotten, since anyone may have said it. *)
+PROCEDURE Secured*(VAR s: Session): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := InvalidState;
+  IF s.upgrading & ~s.over THEN s.upgrading := FALSE; s.startTLS := FALSE; s.isProtected := TRUE; s.wordsSize := 0; s.code := 0; Greet(s); status := Ok END
+RETURN status
+END Secured;
+
+PROCEDURE NextRecipient(VAR s: Session);
+BEGIN Command(s, "RCPT TO:<" + s.result.recipients[s.asked].address + ">", RcptTo)
+END NextRecipient;
+
+(* The message is out of question, but the connection is not. *)
+PROCEDURE GiveUp(VAR s: Session; status: INTEGER);
+BEGIN Settle(s, status); Command(s, "RSET", Reset)
+END GiveUp;
+
+PROCEDURE Negative(code: INTEGER): INTEGER;
+VAR status: INTEGER;
+BEGIN IF code < 500 THEN status := TryLater ELSE status := Refused END   (* LIMITS.md#fixed-by-the-standard *)
+RETURN status
+END Negative;
+
+(* What to say when nobody was accepted. *)
+PROCEDURE NobodyLeft(s: Session): INTEGER;
+VAR i, status: INTEGER;
+BEGIN status := Refused; FOR i := 0 TO s.result.count - 1 DO IF s.result.recipients[i].status = TryLater THEN status := TryLater END END
+RETURN status
+END NobodyLeft;
+
+PROCEDURE React(VAR s: Session);
+VAR code, kind: INTEGER; good, bad: BOOLEAN;
+BEGIN
+  code := s.code; kind := code DIV 100; good := kind = 2; bad := (kind = 4) OR (kind = 5);
+  IF s.delivering THEN s.result.code := code; s.result.answer := Answered(s) END;
+  IF code = 421 THEN
+    (* The server is about to close the connection. *)
+    IF s.awaited = RcptTo THEN s.result.recipients[s.asked].code := code; s.result.recipients[s.asked].answer := s.result.answer END;
+    Settle(s, TryLater); Finish(s, TryLater)
+  ELSIF ~AllSent(s) OR (s.awaited = Idle) THEN
+    (* Spoken too early. A refusal is believed, but then nobody knows where the other one is. *)
+    IF bad & (s.awaited # Idle) THEN Settle(s, Negative(code)); Finish(s, Negative(code)) ELSE Finish(s, Corrupt) END
+  ELSE
+    CASE s.awaited OF
+      Greeting: IF code = 220 THEN Greet(s) ELSIF bad THEN Finish(s, Negative(code)) ELSE Finish(s, Corrupt) END
+    | Ehlo:
+      IF code = 250 THEN Known(s)
+      ELSIF kind = 5 THEN IF s.startTLS THEN Finish(s, NotEncrypted) ELSE Command(s, "HELO " + s.hello, Helo) END
+      ELSIF kind = 4 THEN Finish(s, TryLater) ELSE Finish(s, Corrupt) END
+    | Helo: IF code = 250 THEN Known(s) ELSIF bad THEN Finish(s, Negative(code)) ELSE Finish(s, Corrupt) END
+    | StartTLS: IF code = 220 THEN s.upgrading := TRUE ELSIF bad THEN Finish(s, NotEncrypted) ELSE Finish(s, Corrupt) END
+    | Plain, LoginPassword: IF code = 235 THEN LoggedIn(s) ELSIF kind = 4 THEN Finish(s, TryLater) ELSIF kind = 5 THEN Finish(s, Denied) ELSE Finish(s, Corrupt) END
+    | LoginStart, LoginUser:
+      IF code = 334 THEN
+        s.outAt := 0; s.outSize := 0;
+        IF s.awaited = LoginStart THEN Secret(s, s.user, s.userSize); s.awaited := LoginUser ELSE s.revealed := TRUE; Secret(s, s.password, s.passwordSize); s.awaited := LoginPassword END
+      ELSIF kind = 4 THEN Finish(s, TryLater) ELSIF kind = 5 THEN Finish(s, Denied) ELSE Finish(s, Corrupt) END
+    | MailFrom: IF good THEN s.asked := 0; NextRecipient(s) ELSIF bad THEN GiveUp(s, Negative(code)) ELSE Finish(s, Corrupt) END
+    | RcptTo:
+      IF good OR bad THEN
+        s.result.recipients[s.asked].code := code; s.result.recipients[s.asked].answer := s.result.answer;
+        IF good THEN INC(s.result.accepted) ELSE s.result.recipients[s.asked].status := Negative(code) END;
+        INC(s.asked);
+        IF s.asked < s.result.count THEN NextRecipient(s) ELSIF s.result.accepted > 0 THEN Command(s, "DATA", Data) ELSE GiveUp(s, NobodyLeft(s)) END
+      ELSE Finish(s, Corrupt) END
+    | Data: IF code = 354 THEN s.awaited := Content; s.contentAt := 0; s.lineStart := TRUE; Refill(s) ELSIF bad THEN GiveUp(s, Negative(code)) ELSE Finish(s, Corrupt) END
+    | Content:
+      IF good THEN
+        s.result.status := Ok; IF s.result.accepted < s.result.count THEN s.result.status := SomeRefused END; s.delivering := FALSE; s.awaited := Idle
+      ELSIF bad THEN GiveUp(s, Negative(code)) ELSE Finish(s, Corrupt) END
+    | Reset: IF good THEN s.awaited := Idle ELSE Finish(s, Lost) END
+    | Quitting: Finish(s, Lost)
+    END
+  END
+END React;
+
+(* One line is complete, without its line end. *)
+PROCEDURE Line(VAR s: Session);
+VAR code, i, old: INTEGER; last: BOOLEAN;
+BEGIN
+  IF s.lineSize >= 3 THEN FOR i := 0 TO 2 DO IF (s.line[i] >= 48) & (s.line[i] <= 57) & (code >= 0) THEN code := 10 * code + s.line[i] - 48 ELSE code := -1 END END END;   (* LIMITS.md#fixed-by-the-standard *)
+  last := (s.lineSize = 3) OR (s.lineSize > 3) & (s.line[3] = 32);   (* LIMITS.md#fixed-by-the-standard *)
+  IF (code < 200) OR (code > 599) OR ~last & (s.line[3] # 45) OR (s.lines > 0) & (code # s.code) OR (s.lines = MaxLines) THEN Finish(s, Corrupt)
+  ELSE
+    IF s.lines = 0 THEN s.wordsSize := 0; s.code := code ELSIF (s.awaited = Ehlo) & (code = 250) THEN Offer(s) END;
+    old := s.wordsSize; Note(s); IF s.revealed THEN Hush(s, old) END; INC(s.lines); s.lineSize := 0;
+    IF last THEN s.lines := 0; React(s) END
+  END
+END Line;
+
+(** Hand in count bytes that have arrived. After it look at Step again. *)
+PROCEDURE Feed*(VAR s: Session; data: ARRAY OF BYTE; count: INTEGER);
+VAR i, b: INTEGER;
+BEGIN
+  WHILE (i < count) & ~s.over DO
+    b := data[i]; INC(i);
+    (* Nobody asked. Before the change to TLS this may be someone who slips in answers for afterwards. *)
+    IF s.upgrading THEN Finish(s, Corrupt)
+    ELSIF s.afterCR THEN s.afterCR := FALSE; IF b = 10 THEN Line(s) ELSE Finish(s, Corrupt) END
+    ELSIF b = 13 THEN s.afterCR := TRUE
+    ELSIF (b = 10) OR (s.lineSize = MaxLine) THEN Finish(s, Corrupt)
+    ELSE s.line[s.lineSize] := b; INC(s.lineSize) END
+  END
+END Feed;
+
+(* ---- The caller's side ---- *)
+
+(** What to do next: Ready, Sending, Waiting, Upgrading or Over. *)
+PROCEDURE Step*(s: Session): INTEGER;
+VAR step: INTEGER;
+BEGIN
+  IF s.over THEN step := Over ELSIF s.upgrading THEN step := Upgrading ELSIF ~AllSent(s) THEN step := Sending ELSIF s.awaited = Idle THEN step := Ready ELSE step := Waiting END
+RETURN step
+END Step;
+
+(** The next bytes to send, as many as there is room for. The same again until Sent says that they are gone. *)
+PROCEDURE Output*(s: Session; VAR data: ARRAY OF BYTE; VAR count: INTEGER);
+BEGIN count := 0; WHILE (count < LEN(data)) & (s.outAt + count < s.outSize) DO data[count] := s.out[s.outAt + count]; INC(count) END
+END Output;
+
+(** The connection has taken the first count bytes of Output. *)
+PROCEDURE Sent*(VAR s: Session; count: INTEGER);
+BEGIN
+  ASSERT((count >= 0) & (count <= s.outSize - s.outAt)); INC(s.outAt, count);
+  IF ~s.over & (s.outAt = s.outSize) THEN
+    (* An answer that began before the command was out. Only a refusal of the message may do that. *)
+    IF (s.awaited # Content) & ((s.lineSize > 0) OR (s.lines > 0) OR s.afterCR) THEN Finish(s, Corrupt)
+    ELSIF (s.awaited = Content) & (s.contentAt <= LEN(s.content)) THEN Refill(s)
+    ELSIF (s.awaited >= Plain) & (s.awaited <= LoginPassword) THEN SYSTEM.WIPE(s.out) END
+  END
+END Sent;
+
+(** Why the conversation is over. *)
+PROCEDURE Failure*(s: Session): INTEGER;
+RETURN s.failure
+END Failure;
+
+(** The code and the words of the last answer. Where they repeat a part of the password that has
+   gone out, that and all before it is left out. *)
+PROCEDURE LastAnswer*(s: Session; VAR code: INTEGER; VAR answer: STRING);
+BEGIN code := s.code; answer := Answered(s)
+END LastAnswer;
+
+(** Changes with each answer that brings the message forward, and after its last byte. No message has more of these steps
+   than receivers and four. 0 without a message. *)
+PROCEDURE Place*(s: Session): INTEGER;
+VAR place: INTEGER;
+BEGIN IF s.delivering THEN place := 1000 * s.awaited + s.asked; IF (s.awaited = Content) & AllSent(s) THEN INC(place, 1000) END END
+RETURN place
+END Place;
+
+(** The whole message is sent, and only its answer is missing. *)
+PROCEDURE IsUnanswered*(s: Session): BOOLEAN;
+RETURN s.delivering & (s.awaited = Content) & AllSent(s)
+END IsUnanswered;
+
+(** Whether a message is under way. *)
+PROCEDURE IsDelivering*(s: Session): BOOLEAN;
+RETURN s.delivering
+END IsDelivering;
+
+(** What became of the last message, as soon as IsDelivering is FALSE. *)
+PROCEDURE Delivered*(s: Session; VAR result: Result);
+BEGIN result := s.result
+END Delivered;
+
+(* The server has begun to say something while nobody asked, and nobody waits for the rest. If it is 421, it is about to close the
+   connection, as with the whole answer. Nothing of the words is kept, since they are not whole. *)
+PROCEDURE Interrupted(VAR s: Session): INTEGER;
+VAR status: INTEGER; leaves: BOOLEAN;
+BEGIN
+  IF s.lines > 0 THEN leaves := s.code = 421
+  ELSE leaves := (s.lineSize >= 3) & (s.line[0] = 52) & (s.line[1] = 50) & (s.line[2] = 49) & ((s.lineSize = 3) OR (s.line[3] = 32) OR (s.line[3] = 45)) END;   (* LIMITS.md#fixed-by-the-standard *)
+  IF leaves THEN s.code := 421; status := TryLater ELSE s.code := 0; status := Corrupt END;
+  s.wordsSize := 0; Finish(s, status)
+RETURN status
+END Interrupted;
+
+(** Begin to hand over a message. If a part of an answer to nothing has arrived, the conversation is over instead: TryLater if it is
+   the 421 of a server that is about to close the connection, otherwise Corrupt. *)
+PROCEDURE Deliver*(VAR s: Session; m: Mail.Message): INTEGER;
+VAR status, i: INTEGER; fresh: Result; data: BYTES; size: STRING;
+BEGIN
+  status := Mail.Format(m, data); fresh.count := Mail.RecipientCount(m);
+  IF Step(s) # Ready THEN status := InvalidState
+  ELSIF (s.lineSize > 0) OR (s.lines > 0) OR s.afterCR THEN status := Interrupted(s)
+  ELSIF status # Mail.Ok THEN
+  ELSIF fresh.count = 0 THEN status := Mail.Missing
+  ELSIF s.offersSize & (s.maxSize > 0) & (LEN(data) > s.maxSize) THEN status := TooLarge
+  ELSE
+    FOR i := 0 TO fresh.count - 1 DO fresh.recipients[i].address := Mail.Recipient(m, i) END;
+    s.result := fresh; s.content := data; s.asked := 0; s.delivering := TRUE; IF s.offersSize THEN size := " SIZE=" + Text.FromInt(LEN(data)) END;
+    Command(s, "MAIL FROM:<" + Mail.Sender(m) + ">" + size, MailFrom)
+  END
+RETURN status
+END Deliver;
+
+(** Say goodbye. Afterwards the conversation is over, whatever the server says. *)
+PROCEDURE Quit*(VAR s: Session): INTEGER;
+VAR status: INTEGER;
+BEGIN IF Step(s) = Ready THEN Command(s, "QUIT", Quitting); status := Ok ELSE status := InvalidState END
+RETURN status
+END Quit;
+END SMTP.Protocol.

@@ -1,0 +1,242 @@
+MODULE Peer;
+(* A scripted server. It runs in a second process, which is this program started
+   again, because a client call does not return before the server has answered.
+   The test writes the script for one connection, starts it, makes the client
+   calls, and then asks what the server heard. *)
+IMPORT SMTP, Wire, Names, TCP := Net.TCP, P := Process.Children, Process, IO, Text, M := Bytes.Managed, B := Bytes;
+
+VAR child: P.Child; control: TCP.Stream; port*, portSix*, names: INTEGER; script: BYTES;
+    heard: ARRAY 64 OF BYTES; kept: INTEGER; scene: STRING;
+
+(* A step is a letter, a number in four bytes, and for W that many bytes. *)
+PROCEDURE Number(n: INTEGER): BYTES;
+VAR b: ARRAY 4 OF BYTE; i, rest: INTEGER;
+BEGIN
+  rest := n; FOR i := 3 TO 0 BY -1 DO b[i] := rest MOD 256; rest := rest DIV 256 END
+RETURN BYTES(b)
+END Number;
+
+PROCEDURE NumberIn(data: BYTES): INTEGER;
+VAR n, i: INTEGER;
+BEGIN
+  ASSERT(LEN(data) = 4); FOR i := 0 TO 3 DO n := n * 256 + data[i] END
+RETURN n
+END NumberIn;
+
+PROCEDURE Step(letter: CHAR; n: INTEGER);
+VAR b: ARRAY 1 OF BYTE;
+BEGIN b[0] := ORD(letter); script := script + (BYTES(b) + Number(n))
+END Step;
+
+(* ---- The script ---- *)
+
+PROCEDURE Accept*; BEGIN Step("A", 0) END Accept;           (* take the next connection *)
+PROCEDURE Hear*(count: INTEGER); BEGIN Step("R", count) END Hear;     (* read that many bytes *)
+PROCEDURE HearLine*; BEGIN Step("L", 0) END HearLine;       (* read up to the end of a line *)
+PROCEDURE HearMessage*; BEGIN Step("M", 0) END HearMessage; (* read up to the line with only a dot *)
+PROCEDURE AcceptSix*; BEGIN Step("B", 0) END AcceptSix;     (* the same on [::1], port portSix *)
+PROCEDURE Pause*(ms: INTEGER); BEGIN Step("D", ms) END Pause;
+PROCEDURE Pieces*(size: INTEGER); BEGIN Step("S", size) END Pieces;   (* 1 ms between pieces; 0 for no cuts *)
+PROCEDURE Hang*; BEGIN Step("C", 0) END Hang;               (* close *)
+PROCEDURE HearAll*; BEGIN Step("E", 0) END HearAll;         (* read until the client closes *)
+
+PROCEDURE SayBytes*(data: BYTES);
+BEGIN Step("W", LEN(data)); script := script + data
+END SayBytes;
+
+PROCEDURE Say*(text: STRING);
+BEGIN SayBytes(Text.Encode(text))
+END Say;
+
+(* Answer the next lookup, see Names.Answer. *)
+PROCEDURE Name*(list: STRING);
+VAR data: BYTES;
+BEGIN data := Text.Encode(list); Step("N", LEN(data)); script := script + data
+END Name;
+
+PROCEDURE NameServer*(): STRING;
+RETURN "127.0.0.1:" + Text.FromInt(names)
+END NameServer;
+
+(* The other process ends early only if it gave up waiting or found something wrong, and then its own words stand before this. *)
+PROCEDURE Ended;
+BEGIN Wire.Say(scene + ": THE TEST'S SERVER HAS ENDED, here or in an earlier scene. It said why before this. What the client says now is no fault of its own.")
+END Ended;
+
+(* A number that the other process sends. *)
+PROCEDURE Reply(): INTEGER;
+VAR data: BYTES;
+BEGIN data := Wire.Read(control, 4); IF LEN(data) < 4 THEN Ended END
+RETURN NumberIn(data)
+END Reply;
+
+PROCEDURE Send;
+VAR blank: BYTES; sent: BOOLEAN;
+BEGIN sent := Wire.Write(control, Number(LEN(script)) + script); IF ~sent THEN Ended END; ASSERT(sent); script := blank
+END Send;
+
+(* What the test is about to do. It is told when something goes wrong. *)
+PROCEDURE Scene*(name: STRING);
+BEGIN scene := name
+END Scene;
+
+(* Whether a call ended as it should. If not, the scene and the status are told. *)
+PROCEDURE Is*(got, want: INTEGER): BOOLEAN;
+BEGIN
+  IF got # want THEN
+    Wire.Say(scene + (": status " + (Text.FromInt(got) + (", " + (SMTP.Describe(got) + (" Wanted was " + Text.FromInt(want)))))));
+    IF Wire.Gone(control) THEN Ended END
+  END
+RETURN got = want
+END Is;
+
+(* Start the script. If it goes on with the present connection, nothing may be left there that the client sent earlier:
+   the script would hear that, and answer before the client has asked. The client makes no call while this looks. A script
+   that begins with HearAll may find something: it says nothing before the client is gone.
+   Two things are not seen: bytes that the client still holds or that are on their way, and a script that hears on the present
+   connection only after another first step (Name, or a question of the test). No script does that. *)
+PROCEDURE Go*;
+VAR next, rest: BYTES; n: INTEGER;
+BEGIN
+  IF (LEN(script) > 0) & ~Text.Contains("ABENGUQ", STR(CHR(script[0]))) THEN
+    next := script; script := rest; Step("K", 0); Send; n := Reply(); script := next;
+    IF n > 0 THEN Wire.Say(scene + (": " + (Text.FromInt(n) + " bytes or more of the client were never heard, and the next script would take them for new ones"))) END;
+    ASSERT(n = 0)
+  END;
+  Send
+END Go;
+
+(* What the next Hear or HearAll of the script read. *)
+PROCEDURE HeardBytes*(): BYTES;
+VAR n: INTEGER; data: BYTES;
+BEGIN
+  Step("G", 0); Go; n := Reply(); data := Wire.Read(control, n); ASSERT(LEN(data) = n)
+RETURN data
+END HeardBytes;
+
+PROCEDURE Heard*(): STRING;
+VAR s: STRING; at: INTEGER;
+BEGIN ASSERT(Text.Decode(HeardBytes(), s, at) = 0)
+RETURN s
+END Heard;
+
+(* Nobody has asked for a name or connected since the script last took someone. This does not wait, since nobody can say how long to wait
+   for nothing. A look too early misses something, but sees nothing that was not there; what a client does wrong in such a scene also
+   gives its call another status. A healthy client asks a second time only if this server has said nothing for two seconds. *)
+PROCEDURE Untouched*(): BOOLEAN;
+BEGIN Step("U", 0); Go
+RETURN Reply() = 0
+END Untouched;
+
+(* Drop questions and connections that nobody took. *)
+PROCEDURE Settle*;
+VAR ignored: BOOLEAN;
+BEGIN ignored := Untouched()
+END Settle;
+
+PROCEDURE Start*;
+VAR listener: TCP.Listener; at: INTEGER; name: STRING; args: ARRAY 1 OF STRING;
+BEGIN
+  Wire.Listen(listener, at); ASSERT(Process.ProgramName(name) = Process.Ok);
+  args[0] := Text.FromInt(at); ASSERT(P.Start(child, name, args, 1) = P.Ok);
+  Wire.Accept(listener, control); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  port := NumberIn(Wire.Read(control, 4)); portSix := NumberIn(Wire.Read(control, 4)); names := NumberIn(Wire.Read(control, 4))
+END Start;
+
+PROCEDURE Stop*;
+VAR outcome: P.Outcome;
+BEGIN
+  Step("Q", 0); Go; ASSERT(P.Wait(child, 15000, outcome) = P.Ok); ASSERT(P.Succeeded(outcome));
+  ASSERT(TCP.Close(control) = IO.Ok)
+END Stop;
+
+(* ---- The other process ---- *)
+
+(* What was heard is kept until the test asks. It cannot take it earlier, while its
+   own client call is waiting for the rest of the script. *)
+PROCEDURE Keep(data: BYTES);
+BEGIN heard[kept] := data; INC(kept)
+END Keep;
+
+PROCEDURE Report(VAR to: TCP.Stream);
+VAR i: INTEGER;
+BEGIN
+  ASSERT(kept > 0); ASSERT(Wire.Write(to, Number(LEN(heard[0])) + heard[0])); DEC(kept);
+  FOR i := 0 TO kept - 1 DO heard[i] := heard[i + 1] END
+END Report;
+
+(* Read until the bytes end with this, or the stream ends. *)
+PROCEDURE Until(VAR client: TCP.Stream; mark: BYTES): BYTES;
+VAR data, one: BYTES; block: ARRAY 65536 OF BYTE; n, k: INTEGER; found: BOOLEAN;
+BEGIN
+  REPEAT
+    one := Wire.Read(client, 1); IF LEN(one) = 1 THEN block[n] := one[0]; INC(n) END;
+    k := 0; WHILE (k < LEN(mark)) & (k < n) & (block[n - 1 - k] = mark[LEN(mark) - 1 - k]) DO INC(k) END; found := k = LEN(mark)
+  UNTIL found OR (LEN(one) = 0);
+  ASSERT(M.Freeze(block, n, data) = M.Ok)
+RETURN data
+END Until;
+
+PROCEDURE Speak(VAR client: TCP.Stream; data: BYTES; size: INTEGER);
+VAR at, n: INTEGER; ok: BOOLEAN; block: ARRAY 256 OF BYTE; piece: BYTES; i: INTEGER;
+BEGIN
+  IF size = 0 THEN ok := Wire.Write(client, data)
+  ELSE
+    ok := TRUE;
+    WHILE ok & (at < LEN(data)) DO
+      n := LEN(data) - at; IF n > size THEN n := size END;
+      FOR i := 0 TO n - 1 DO block[i] := data[at + i] END;
+      ASSERT(M.Freeze(block, n, piece) = M.Ok); ok := Wire.Write(client, piece); INC(at, n); Wire.Sleep(1)
+    END
+  END
+END Speak;
+
+PROCEDURE Part(data: BYTES; start, count: INTEGER): BYTES;
+VAR part: B.Range; block: ARRAY 4096 OF BYTE; result, piece: BYTES;
+BEGIN
+  part.start := start;
+  WHILE part.start < start + count DO
+    part.count := start + count - part.start; IF part.count > LEN(block) THEN part.count := LEN(block) END;
+    ASSERT(M.CopyFrom(data, part, block, 0)); ASSERT(M.Freeze(block, part.count, piece) = M.Ok);
+    result := result + piece; INC(part.start, part.count)
+  END
+RETURN result
+END Part;
+
+(* Do scripts until one says Q, or until the test is gone. A script is read whole
+   before it runs, because the test may only make its client call after that. *)
+PROCEDURE Serve*(test: INTEGER);
+VAR listener, six: TCP.Listener; from, client: TCP.Stream; list: STRING; own, ownSix, asked, bad, at, n, size, letter, ignored: INTEGER;
+    head, steps: BYTES; going: BOOLEAN;
+BEGIN
+  Wire.Listen(listener, own); Wire.ListenSix(six, ownSix); Names.Open(asked); Wire.Connect(from, test);
+  ASSERT(Wire.Write(from, Number(own) + (Number(ownSix) + Number(asked))));
+  going := TRUE;
+  WHILE going DO
+    Wire.Idle(from); head := Wire.Read(from, 4); at := 0;
+    IF LEN(head) = 0 THEN going := FALSE ELSE steps := Wire.Read(from, NumberIn(head)) END;
+    WHILE going & (at < LEN(steps)) DO
+      letter := steps[at]; n := NumberIn(Part(steps, at + 1, 4)); INC(at, 5);
+      CASE CHR(letter) OF
+        "A": ignored := TCP.Close(client); Wire.Accept(listener, client); size := 0; kept := 0
+      | "B": ignored := TCP.Close(client); Wire.Accept(six, client); size := 0; kept := 0
+      | "N": ASSERT(Text.Decode(Part(steps, at, n), list, bad) = 0); INC(at, n); Names.Answer(list)
+      | "U": ASSERT(Wire.Write(from, Number(Names.Waiting() + (Wire.Untaken(listener) + Wire.Untaken(six)))))
+      | "R": Keep(Wire.Read(client, n))
+      | "L": Keep(Until(client, BYTES("\r\n"::bytes)))
+      | "M": Keep(Until(client, BYTES("\r\n.\r\n"::bytes)))
+      | "E": Keep(Wire.Read(client, 1000000000))
+      | "G": Report(from)
+      | "K": ASSERT(Wire.Write(from, Number(Wire.Unread(client))))
+      | "W": Speak(client, Part(steps, at, n), size); INC(at, n)
+      | "S": size := n
+      | "D": Wire.Sleep(n)
+      | "C": ASSERT(TCP.Close(client) = IO.Ok)
+      | "Q": going := FALSE
+      END
+    END
+  END;
+  ignored := TCP.Close(client); ignored := TCP.Close(from); ASSERT(TCP.CloseListener(listener) = IO.Ok);
+  ASSERT(TCP.CloseListener(six) = IO.Ok); Names.Shut
+END Serve;
+END Peer.

@@ -1,0 +1,23 @@
+MODULE Main;
+(* Hand a message to the mail server that the argument names, for example localhost, and ask for it if there is none. Port 1025
+   is that of the usual test servers, which deliver nothing. *)
+IMPORT SMTP, Mail := SMTP.Mail, IO, IO.Console, Process;
+
+PROCEDURE Send(server: STRING);
+VAR m: Mail.Message; options: SMTP.Options; report: SMTP.Report; status: INTEGER;
+BEGIN
+  ASSERT(Mail.Write(m, "harbour@example.org", "ann@example.org", "Low tide", "Today at 14:10.") = Mail.Ok);
+  SMTP.Defaults(options); options.port := 1025;   (* on this computer nothing more is needed: no TLS *)
+  status := SMTP.SendWith(server, m, options, report);
+  IF status = SMTP.Ok THEN ASSERT(Console.PrintLine("The server has it.") = IO.Ok)
+  ELSE ASSERT(Console.PrintLine("Not sent: " + SMTP.Describe(status) + ".") = IO.Ok) END
+END Send;
+
+PROCEDURE main(): INTEGER;
+VAR server: STRING;
+BEGIN
+  IF Process.Argument(0, server) = Process.Ok THEN Send(server)
+  ELSE ASSERT(Console.PrintLine("Which server? Give its name, for example localhost.") = IO.Ok) END
+RETURN 0
+END main;
+END Main.
